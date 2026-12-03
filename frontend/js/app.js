@@ -42,7 +42,7 @@ document.getElementById('btn-process').addEventListener('click', async () => {
   stopPolling();
   captureSec.classList.add('hidden');
   loadingSec.classList.remove('hidden');
-  statusText.textContent = 'Mengunggah foto ke server...';
+  statusText.textContent = 'Uploading photos to the server...';
 
   if (USE_MOCK) {
     setTimeout(() => {
@@ -61,16 +61,16 @@ document.getElementById('btn-process').addEventListener('click', async () => {
     });
 
     if (!postRes.ok) {
-      throw new Error(`POST /api/scan gagal (HTTP ${postRes.status})`);
+      throw new Error(`POST /api/scan failed (HTTP ${postRes.status})`);
     }
 
     const postData = await postRes.json();
     const jobId = postData.job_id;
     if (!jobId) {
-      throw new Error('Respons server tidak menyertakan job_id');
+      throw new Error('The server response did not include a job_id');
     }
 
-    statusText.textContent = `Memproses objek 3D (${jobId})...`;
+    statusText.textContent = `Processing 3D object (${jobId})...`;
 
     let attempts = 0;
     pollTimer = setInterval(async () => {
@@ -79,13 +79,13 @@ document.getElementById('btn-process').addEventListener('click', async () => {
       try {
         const statusRes = await fetch(`${API_BASE.replace(/\/+$/, '')}/api/scan/${encodeURIComponent(jobId)}`);
         if (!statusRes.ok) {
-          throw new Error(`GET /api/scan/${jobId} gagal (HTTP ${statusRes.status})`);
+          throw new Error(`GET /api/scan/${jobId} failed (HTTP ${statusRes.status})`);
         }
 
         const data = await statusRes.json();
 
         if (data.status === 'processing' || data.status === 'queued' || data.status === 'pending') {
-          statusText.textContent = `Sedang memproses model 3D... (${attempts * 3} detik)`;
+          statusText.textContent = `Processing your 3D model... (${attempts * 3}s)`;
           return;
         }
 
@@ -98,25 +98,25 @@ document.getElementById('btn-process').addEventListener('click', async () => {
 
         if (data.status === 'failed' || data.status === 'not_found') {
           stopPolling();
-          alert(`Proses gagal (${data.status}). Silakan coba ulang.`);
+          alert(`Processing failed (${data.status}). Please try again.`);
           resetView();
           return;
         }
 
         if (attempts >= MAX_POLL_ATTEMPTS) {
           stopPolling();
-          alert('Waktu pemrosesan habis. Cek status server backend lalu coba lagi.');
+          alert('Processing timed out. Check the backend server status and try again.');
           resetView();
         }
       } catch (pollErr) {
         stopPolling();
-        alert(pollErr.message || 'Gagal mengecek status job ke backend.');
+        alert(pollErr.message || 'Could not check the job status on the backend.');
         resetView();
       }
     }, POLL_INTERVAL_MS);
   } catch (err) {
     stopPolling();
-    alert(err.message || 'Tidak dapat terhubung ke server backend.');
+    alert(err.message || 'Could not connect to the backend server.');
     resetView();
   }
 });

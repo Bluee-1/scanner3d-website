@@ -1,10 +1,10 @@
 let collectedFiles = [];
 const MAX_FILES = 4;
 const ANGLE_GUIDES = [
-  'Sudut 1/4: Tampak Depan',
-  'Sudut 2/4: Samping Kanan',
-  'Sudut 3/4: Samping Kiri / Belakang',
-  'Sudut 4/4: Tampak Atas / Detail'
+  'Angle 1/4: Front view',
+  'Angle 2/4: Right side',
+  'Angle 3/4: Left side / Back',
+  'Angle 4/4: Top view / Detail'
 ];
 
 export async function initCamera() {
@@ -60,7 +60,7 @@ function updateAngleHint() {
   if (!hintEl) return;
 
   if (collectedFiles.length >= MAX_FILES) {
-    hintEl.textContent = 'Kuota penuh (4/4 foto siap diproses)';
+    hintEl.textContent = 'Limit reached (4/4 photos ready to process)';
     return;
   }
 
