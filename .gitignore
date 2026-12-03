@@ -1,0 +1,17 @@
+# Python & virtual environment
+backend/venv/
+backend/.venv/
+backend/__pycache__/
+__pycache__/
+*.py[cod]
+.env
+
+# File sementara hasil scan & upload
+backend/uploads/*
+backend/outputs/*
+!backend/uploads/.gitkeep
+!backend/outputs/.gitkeep
+
+# OS & editor
+.DS_Store
+.vscode/
