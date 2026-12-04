@@ -19,6 +19,7 @@ import torch
 import trimesh
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_erosion
+from scipy.spatial import ConvexHull
 
 logger = logging.getLogger(__name__)
 
@@ -330,8 +331,101 @@ def _extract_point_cloud(
     return filtered_pts, filtered_cols
 
 
+def _to_largest_trimesh(o3d_mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
+    """Convert an Open3D mesh to Trimesh and keep its largest connected component."""
+    tm = trimesh.Trimesh(
+        vertices=np.asarray(o3d_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(o3d_mesh.triangles, dtype=np.int64),
+        process=True,
+    )
+    comps = tm.split(only_watertight=False)
+    if len(comps) > 1:
+        tm = max(comps, key=lambda c: len(c.faces))
+    return tm
+
+
+def _clean_o3d_mesh(mesh: o3d.geometry.TriangleMesh) -> o3d.geometry.TriangleMesh:
+    """Remove degenerate, duplicated, and non-manifold geometry from an Open3D mesh."""
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_non_manifold_edges()
+    return mesh
+
+
+def _prune_poisson_by_distance(
+    mesh: o3d.geometry.TriangleMesh,
+    pcd: o3d.geometry.PointCloud,
+    max_dist: float,
+) -> o3d.geometry.TriangleMesh:
+    """Discard Poisson extrapolation far from actual reconstructed points."""
+    vert_pcd = o3d.geometry.PointCloud()
+    vert_pcd.points = mesh.vertices
+    dists = np.asarray(vert_pcd.compute_point_cloud_distance(pcd))
+    remove_mask = dists > max_dist
+    if np.count_nonzero(~remove_mask) > 100:
+        mesh.remove_vertices_by_mask(remove_mask)
+    return _clean_o3d_mesh(mesh)
+
+
+def _synthesize_base_cap_points(
+    tm: trimesh.Trimesh,
+    interior_center: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Synthesize planar base cap points and outward normals for unphotographed open undersides."""
+    if len(tm.faces) == 0 or tm.is_watertight:
+        return None
+    edges_sorted = np.sort(tm.edges, axis=1)
+    uniq_edges, counts = np.unique(edges_sorted, axis=0, return_counts=True)
+    boundary_edges = uniq_edges[counts == 1]
+    if len(boundary_edges) < 12:
+        return None
+
+    b_pts = tm.vertices[np.unique(boundary_edges)]
+    b_center = b_pts.mean(axis=0)
+    _, _, vh = np.linalg.svd(b_pts - b_center)
+    up_vec = vh[-1]
+    if np.dot(up_vec, interior_center - b_center) < 0:
+        up_vec = -up_vec
+    up_vec = up_vec / (np.linalg.norm(up_vec) + 1e-12)
+
+    uv_rim = np.column_stack([(b_pts - b_center) @ vh[0], (b_pts - b_center) @ vh[1]])
+    try:
+        hull = ConvexHull(uv_rim)
+    except Exception:
+        return None
+
+    hull_pts = uv_rim[hull.vertices]
+    umin, vmin = hull_pts.min(axis=0)
+    umax, vmax = hull_pts.max(axis=0)
+    gu, gv = np.meshgrid(np.linspace(umin, umax, 36), np.linspace(vmin, vmax, 36))
+    grid_uv = np.column_stack([gu.ravel(), gv.ravel()])
+    inside = np.all(hull.equations[:, :2] @ grid_uv.T + hull.equations[:, 2:3] <= -1e-4, axis=0)
+    cap_uv = grid_uv[inside]
+    if len(cap_uv) < 10:
+        return None
+
+    cap_pts = b_center + cap_uv[:, 0:1] * vh[0] + cap_uv[:, 1:2] * vh[1]
+    cap_normals = np.tile(-up_vec, (len(cap_pts), 1))
+    return cap_pts, cap_normals, up_vec
+
+
+def _rotation_between(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Compute a 3x3 proper rotation matrix aligning unit vector src to dst."""
+    a = src / (np.linalg.norm(src) + 1e-12)
+    b = dst / (np.linalg.norm(dst) + 1e-12)
+    v = np.cross(a, b)
+    c = float(np.dot(a, b))
+    if np.linalg.norm(v) > 1e-6:
+        k = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+        return np.eye(3) + k + k @ k * (1.0 / (1.0 + c))
+    if c < 0.0:
+        return np.diag([1.0, -1.0, -1.0])
+    return np.eye(3)
+
+
 def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.geometry.TriangleMesh:
-    """Clean point cloud and reconstruct a smooth distance-clipped Poisson mesh."""
+    """Clean point cloud, close unphotographed base openings, and build a smooth Poisson mesh."""
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
     pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0.0, 1.0))
@@ -339,43 +433,46 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
     if len(pcd.points) > 12_000:
         bbox = pcd.get_axis_aligned_bounding_box()
         diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
-        pcd = pcd.voxel_down_sample(voxel_size=diag / 85.0)
+        pcd = pcd.voxel_down_sample(voxel_size=diag / 65.0)
 
-    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=24, std_ratio=1.6)
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=24, std_ratio=1.5)
     if len(pcd.points) < 100:
         raise ValueError("Point cloud became too sparse after outlier removal.")
 
     bbox = pcd.get_axis_aligned_bounding_box()
     diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
     pcd.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.06, max_nn=30)
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.08, max_nn=35)
     )
 
     # Orient normals away from interior core so open-bottom captures do not invert or fold.
     pts_arr = np.asarray(pcd.points)
     normals_arr = np.asarray(pcd.normals).copy()
     center = np.median(pts_arr, axis=0)
-    flip_mask = np.sum(normals_arr * (pts_arr - center), axis=1) < 0
-    normals_arr[flip_mask] *= -1.0
+    normals_arr[np.sum(normals_arr * (pts_arr - center), axis=1) < 0] *= -1.0
     pcd.normals = o3d.utility.Vector3dVector(normals_arr)
 
     mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        pcd, depth=POISSON_DEPTH, linear_fit=True
+        pcd, depth=POISSON_DEPTH, linear_fit=False
     )
+    mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.045)
 
-    # Prune extrapolated Poisson curtain far from any real point instead of density quantiles.
-    vert_pcd = o3d.geometry.PointCloud()
-    vert_pcd.points = mesh.vertices
-    dists = np.asarray(vert_pcd.compute_point_cloud_distance(pcd))
-    remove_mask = dists > (diag * 0.045)
-    if np.count_nonzero(~remove_mask) > 100:
-        mesh.remove_vertices_by_mask(remove_mask)
+    cap_result = _synthesize_base_cap_points(_to_largest_trimesh(mesh), center)
+    up_vec = None
+    if cap_result is not None:
+        cap_pts, cap_normals, up_vec = cap_result
+        pcd_closed = o3d.geometry.PointCloud()
+        pcd_closed.points = o3d.utility.Vector3dVector(np.vstack([pts_arr, cap_pts]))
+        pcd_closed.normals = o3d.utility.Vector3dVector(np.vstack([normals_arr, cap_normals]))
+        mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+            pcd_closed, depth=POISSON_DEPTH, linear_fit=False
+        )
+        mesh = _clean_o3d_mesh(mesh)
 
-    mesh.remove_degenerate_triangles()
-    mesh.remove_duplicated_triangles()
-    mesh.remove_duplicated_vertices()
-    mesh.remove_non_manifold_edges()
-    mesh = mesh.filter_smooth_taubin(number_of_iterations=5)
+    mesh = mesh.filter_smooth_taubin(number_of_iterations=18)
+    if up_vec is not None:
+        # Rotate up_vec to -Y in VGGT space so _finalize_trimesh_and_export's Y/Z flip places base flat at +Y up.
+        mesh.rotate(_rotation_between(up_vec, np.array([0.0, -1.0, 0.0])), center=(0.0, 0.0, 0.0))
 
     if len(mesh.triangles) == 0:
         raise ValueError("Open3D Poisson reconstruction produced an empty mesh.")
@@ -388,15 +485,7 @@ def _finalize_trimesh_and_export(
     target_size_mm: float = TARGET_MODEL_MM,
 ) -> dict:
     """Convert Open3D mesh to Trimesh, keep main component, scale to mm, and export .stl."""
-    mesh = trimesh.Trimesh(
-        vertices=np.asarray(o3d_mesh.vertices, dtype=np.float64),
-        faces=np.asarray(o3d_mesh.triangles, dtype=np.int64),
-        process=True,
-    )
-
-    components = mesh.split(only_watertight=False)
-    if len(components) > 1:
-        mesh = max(components, key=lambda c: len(c.faces))
+    mesh = _to_largest_trimesh(o3d_mesh)
 
     if len(mesh.faces) == 0:
         raise ValueError("Generated mesh contains no faces.")
