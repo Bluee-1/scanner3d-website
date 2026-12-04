@@ -18,17 +18,19 @@ import open3d as o3d
 import torch
 import trimesh
 from PIL import Image, ImageOps
-from rembg import new_session, remove
+from scipy.ndimage import binary_erosion
 
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent
 os.environ.setdefault("HF_HOME", str(BACKEND_DIR / ".cache" / "huggingface"))
+os.environ.setdefault("U2NET_HOME", str(BACKEND_DIR / ".cache" / "u2net"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from rembg import new_session, remove  # noqa: E402
 from torchvision import transforms as TF  # noqa: E402
 from vggt.models.vggt import VGGT  # noqa: E402
 
@@ -36,10 +38,10 @@ MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
 LOCAL_WEIGHTS_PATH = Path(
     os.getenv("VGGT_WEIGHTS_PATH", str(BACKEND_DIR / ".cache" / "model.safetensors"))
 )
-REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2netp")
-TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "512"))
-VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "336"))
-POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "7"))
+REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "isnet-general-use")
+TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "768"))
+VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "518"))
+POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "8"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -162,21 +164,43 @@ def _resize_for_rembg(img: Image.Image, max_side: int = TARGET_INPUT_MAX_PX) -> 
     return img
 
 
-def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = VGGT_TARGET_SIZE) -> np.ndarray:
-    """Resize and pad an alpha channel identically to VGGT's mode='pad' preprocessing."""
-    width, height = alpha.size
+def _compute_vggt_dims(width: int, height: int, target_size: int = VGGT_TARGET_SIZE) -> tuple[int, int]:
+    """Compute aspect-preserving (new_width, new_height) divisible by 14 for VGGT."""
+    aligned_target = max(14, (target_size // 14) * 14)
     if width >= height:
-        new_width = target_size
+        new_width = aligned_target
         new_height = max(14, round(height * (new_width / width) / 14) * 14)
     else:
-        new_height = target_size
+        new_height = aligned_target
         new_width = max(14, round(width * (new_height / height) / 14) * 14)
+    return new_width, new_height
 
+
+def _erode_foreground_mask(mask: np.ndarray, pixels: int = 2) -> np.ndarray:
+    """Trim noisy silhouette boundary pixels while falling back safely for thin objects."""
+    orig_count = int(np.count_nonzero(mask))
+    if orig_count < 400:
+        return mask
+    for step in range(pixels, 0, -1):
+        eroded = binary_erosion(mask, iterations=step)
+        if int(np.count_nonzero(eroded)) >= max(250, int(0.45 * orig_count)):
+            return eroded
+    return mask
+
+
+def _pad_alpha_mask_like_vggt(
+    alpha: Image.Image,
+    target_size: int = VGGT_TARGET_SIZE,
+    target_hw: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Resize and pad an alpha channel to match the VGGT batch tensor geometry."""
+    new_width, new_height = _compute_vggt_dims(*alpha.size, target_size=target_size)
     resized = alpha.resize((new_width, new_height), Image.Resampling.BILINEAR)
     arr = np.asarray(resized, dtype=np.uint8) > 127
 
-    h_pad = target_size - arr.shape[0]
-    w_pad = target_size - arr.shape[1]
+    batch_h, batch_w = target_hw if target_hw is not None else (target_size, target_size)
+    h_pad = batch_h - arr.shape[0]
+    w_pad = batch_w - arr.shape[1]
     pad_top = max(0, h_pad // 2)
     pad_bottom = max(0, h_pad - pad_top)
     pad_left = max(0, w_pad // 2)
@@ -184,16 +208,16 @@ def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = VGGT_TARGET
 
     if h_pad > 0 or w_pad > 0:
         arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
-    return arr
+    return _erode_foreground_mask(arr)
 
 
 def _preprocess_images_for_vggt(
     image_paths: list[str],
     target_size: int = VGGT_TARGET_SIZE,
 ) -> torch.Tensor:
-    """Pad and resize RGBA/RGB images to target_size x target_size (divisible by 14) for VGGT."""
+    """Resize images preserving aspect ratio (divisible by 14) and pad minimally to batch shape."""
     to_tensor = TF.ToTensor()
-    tensors: list[torch.Tensor] = []
+    prepared: list[tuple[torch.Tensor, int, int]] = []
 
     for path in image_paths:
         with Image.open(path) as img:
@@ -201,20 +225,18 @@ def _preprocess_images_for_vggt(
                 bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
                 img = Image.alpha_composite(bg, img)
             img = img.convert("RGB")
-            width, height = img.size
-
-            if width >= height:
-                new_width = target_size
-                new_height = max(14, round(height * (new_width / width) / 14) * 14)
-            else:
-                new_height = target_size
-                new_width = max(14, round(width * (new_height / height) / 14) * 14)
-
+            new_width, new_height = _compute_vggt_dims(*img.size, target_size=target_size)
             img = img.resize((new_width, new_height), Image.Resampling.BICUBIC)
             tensor = to_tensor(img)
+            prepared.append((tensor, new_height, new_width))
 
-        h_pad = target_size - tensor.shape[1]
-        w_pad = target_size - tensor.shape[2]
+    batch_h = max(h for _, h, _ in prepared)
+    batch_w = max(w for _, _, w in prepared)
+
+    tensors: list[torch.Tensor] = []
+    for tensor, h, w in prepared:
+        h_pad = batch_h - h
+        w_pad = batch_w - w
         if h_pad > 0 or w_pad > 0:
             pad_top = h_pad // 2
             pad_bottom = h_pad - pad_top
@@ -233,30 +255,37 @@ def _remove_background_batch(
     work_dir: Path,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[list[str], np.ndarray]:
-    """Run rembg on input photos, saving clean PNGs and returning (S, 518, 518) foreground masks."""
+    """Keep full RGB scene photos for VGGT alignment and build matched rembg foreground masks."""
     session = get_rembg_session()
-    cleaned_paths: list[str] = []
-    fg_masks: list[np.ndarray] = []
+    raw_paths: list[str] = []
+    alpha_channels: list[Image.Image] = []
+    resized_dims: list[tuple[int, int]] = []
     total = len(image_paths)
 
     for idx, src_path in enumerate(image_paths):
         if on_progress is not None:
             on_progress(f"Removing background ({idx + 1}/{total})...")
         with Image.open(src_path) as raw_img:
-            prepped = _resize_for_rembg(raw_img).convert("RGBA")
-        cutout = remove(prepped, session=session)
+            prepped = _resize_for_rembg(raw_img).convert("RGB")
+
+        out_rgb = work_dir / f"raw_{idx:02d}.png"
+        prepped.save(out_rgb, format="PNG")
+        raw_paths.append(str(out_rgb))
+        resized_dims.append(_compute_vggt_dims(*prepped.size, target_size=VGGT_TARGET_SIZE))
+
+        cutout = remove(prepped.convert("RGBA"), session=session)
         if not isinstance(cutout, Image.Image):
             cutout = Image.fromarray(cutout)
-        cutout = cutout.convert("RGBA")
+        alpha_channels.append(cutout.convert("RGBA").getchannel("A"))
 
-        out_png = work_dir / f"clean_{idx:02d}.png"
-        cutout.save(out_png, format="PNG")
-        cleaned_paths.append(str(out_png))
+    batch_w = max(w for w, _ in resized_dims)
+    batch_h = max(h for _, h in resized_dims)
+    fg_masks = [
+        _pad_alpha_mask_like_vggt(alpha, target_size=VGGT_TARGET_SIZE, target_hw=(batch_h, batch_w))
+        for alpha in alpha_channels
+    ]
 
-        alpha_channel = cutout.getchannel("A")
-        fg_masks.append(_pad_alpha_mask_like_vggt(alpha_channel, target_size=VGGT_TARGET_SIZE))
-
-    return cleaned_paths, np.stack(fg_masks, axis=0)
+    return raw_paths, np.stack(fg_masks, axis=0)
 
 
 def _extract_point_cloud(
@@ -304,7 +333,7 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
         diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
         pcd = pcd.voxel_down_sample(voxel_size=diag / 160.0)
 
-    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=24, std_ratio=1.6)
     if len(pcd.points) < 100:
         raise ValueError("Point cloud became too sparse after outlier removal.")
 
@@ -323,7 +352,7 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
     )
     densities_arr = np.asarray(densities)
     if densities_arr.size > 0:
-        remove_mask = densities_arr < float(np.quantile(densities_arr, 0.12))
+        remove_mask = densities_arr < float(np.quantile(densities_arr, 0.06))
         if np.count_nonzero(~remove_mask) > 100:
             mesh.remove_vertices_by_mask(remove_mask)
 
@@ -403,15 +432,15 @@ def process_images_to_stl(
             on_progress(msg)
 
     with tempfile.TemporaryDirectory(prefix="vggt_work_") as tmp_dir:
-        _report("Loading background removal model...")
-        cleaned_paths, fg_masks = _remove_background_batch(
+        _report("Removing background masks...")
+        scene_paths, fg_masks = _remove_background_batch(
             src_paths, Path(tmp_dir), on_progress=on_progress
         )
 
         _report("Loading VGGT 3D model...")
         model, device = get_vggt_model()
         _report("Running VGGT 3D reconstruction...")
-        images_tensor = _preprocess_images_for_vggt(cleaned_paths, target_size=VGGT_TARGET_SIZE).to(device)
+        images_tensor = _preprocess_images_for_vggt(scene_paths, target_size=VGGT_TARGET_SIZE).to(device)
 
         with torch.no_grad():
             predictions = model(images_tensor)
