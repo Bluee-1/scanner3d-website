@@ -30,6 +30,9 @@ from torchvision import transforms as TF  # noqa: E402
 from vggt.models.vggt import VGGT  # noqa: E402
 
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
+LOCAL_WEIGHTS_PATH = Path(
+    os.getenv("VGGT_WEIGHTS_PATH", str(BACKEND_DIR / ".cache" / "model.safetensors"))
+)
 REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2netp")
 TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "512"))
 VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "336"))
@@ -63,10 +66,17 @@ def get_vggt_model() -> tuple[VGGT, str]:
     with _model_lock:
         if _vggt_model is None:
             device = get_device()
-            logger.info("Loading VGGT model (%s) on %s...", MODEL_ID, device)
-            model = VGGT.from_pretrained(MODEL_ID)
+            if LOCAL_WEIGHTS_PATH.is_file():
+                from safetensors.torch import load_model
+
+                logger.info("Loading VGGT model from %s on %s...", LOCAL_WEIGHTS_PATH, device)
+                model = VGGT(img_size=518, patch_size=14, embed_dim=1024)
+                load_model(model, str(LOCAL_WEIGHTS_PATH), strict=False, device=device)
+            else:
+                logger.info("Loading VGGT model (%s) on %s...", MODEL_ID, device)
+                model = VGGT.from_pretrained(MODEL_ID)
+                model = model.to(device)
             model.eval()
-            model = model.to(device)
             _vggt_model = model
             _vggt_device = device
         assert _vggt_device is not None
