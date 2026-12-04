@@ -294,28 +294,36 @@ def _extract_point_cloud(
     colors_rgb: np.ndarray,
     fg_masks: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Filter VGGT world_points using foreground mask, finiteness, and confidence percentile."""
-    pts = world_points.reshape(-1, 3)
-    conf = world_points_conf.reshape(-1)
-    cols = colors_rgb.reshape(-1, 3)
-
-    finite_mask = np.isfinite(pts).all(axis=1) & np.isfinite(conf) & (conf > 1e-4)
+    """Filter VGGT world_points per frame using foreground mask, finiteness, and tail trim."""
+    finite_mask = (
+        np.isfinite(world_points).all(axis=-1)
+        & np.isfinite(world_points_conf)
+        & (world_points_conf > 1e-4)
+    )
 
     if fg_masks.shape == world_points_conf.shape:
-        fg_flat = fg_masks.reshape(-1)
+        fg_valid = finite_mask & fg_masks
         # Fallback if rembg removed virtually everything
-        if np.count_nonzero(fg_flat & finite_mask) >= 500:
-            finite_mask = finite_mask & fg_flat
+        if np.count_nonzero(fg_valid) >= 500:
+            finite_mask = fg_valid
 
-    valid_conf = conf[finite_mask]
-    if valid_conf.size < 200:
+    if np.count_nonzero(finite_mask) < 200:
         raise ValueError("Insufficient valid 3D points reconstructed from input images.")
 
-    conf_threshold = float(np.percentile(valid_conf, 25.0))
-    keep_mask = finite_mask & (conf >= conf_threshold)
+    # Filter per frame so views of darker surfaces with lower relative confidence are not gouged out.
+    if world_points.ndim >= 3:
+        keep_mask = np.zeros_like(finite_mask, dtype=bool)
+        for idx in range(world_points.shape[0]):
+            frame_valid = finite_mask[idx]
+            if np.any(frame_valid):
+                thr = float(np.percentile(world_points_conf[idx][frame_valid], 8.0))
+                keep_mask[idx] = frame_valid & (world_points_conf[idx] >= thr)
+    else:
+        thr = float(np.percentile(world_points_conf[finite_mask], 8.0))
+        keep_mask = finite_mask & (world_points_conf >= thr)
 
-    filtered_pts = pts[keep_mask].astype(np.float64)
-    filtered_cols = cols[keep_mask].astype(np.float64)
+    filtered_pts = world_points[keep_mask].astype(np.float64)
+    filtered_cols = colors_rgb[keep_mask].astype(np.float64)
     if filtered_pts.shape[0] < 200:
         raise ValueError("Too few high-confidence 3D points after filtering.")
 
@@ -323,15 +331,15 @@ def _extract_point_cloud(
 
 
 def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.geometry.TriangleMesh:
-    """Clean point cloud and reconstruct a watertight-oriented mesh via Open3D Poisson."""
+    """Clean point cloud and reconstruct a smooth distance-clipped Poisson mesh."""
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
     pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0.0, 1.0))
 
-    if len(pcd.points) > 120_000:
+    if len(pcd.points) > 12_000:
         bbox = pcd.get_axis_aligned_bounding_box()
         diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
-        pcd = pcd.voxel_down_sample(voxel_size=diag / 160.0)
+        pcd = pcd.voxel_down_sample(voxel_size=diag / 85.0)
 
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=24, std_ratio=1.6)
     if len(pcd.points) < 100:
@@ -340,26 +348,34 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
     bbox = pcd.get_axis_aligned_bounding_box()
     diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
     pcd.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.035, max_nn=30)
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.06, max_nn=30)
     )
-    try:
-        pcd.orient_normals_consistent_tangent_plane(k=15)
-    except Exception:
-        pcd.orient_normals_towards_camera_location(camera_location=bbox.get_center() + np.array([0.0, 0.0, diag]))
 
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        pcd, depth=POISSON_DEPTH
+    # Orient normals away from interior core so open-bottom captures do not invert or fold.
+    pts_arr = np.asarray(pcd.points)
+    normals_arr = np.asarray(pcd.normals).copy()
+    center = np.median(pts_arr, axis=0)
+    flip_mask = np.sum(normals_arr * (pts_arr - center), axis=1) < 0
+    normals_arr[flip_mask] *= -1.0
+    pcd.normals = o3d.utility.Vector3dVector(normals_arr)
+
+    mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pcd, depth=POISSON_DEPTH, linear_fit=True
     )
-    densities_arr = np.asarray(densities)
-    if densities_arr.size > 0:
-        remove_mask = densities_arr < float(np.quantile(densities_arr, 0.06))
-        if np.count_nonzero(~remove_mask) > 100:
-            mesh.remove_vertices_by_mask(remove_mask)
+
+    # Prune extrapolated Poisson curtain far from any real point instead of density quantiles.
+    vert_pcd = o3d.geometry.PointCloud()
+    vert_pcd.points = mesh.vertices
+    dists = np.asarray(vert_pcd.compute_point_cloud_distance(pcd))
+    remove_mask = dists > (diag * 0.045)
+    if np.count_nonzero(~remove_mask) > 100:
+        mesh.remove_vertices_by_mask(remove_mask)
 
     mesh.remove_degenerate_triangles()
     mesh.remove_duplicated_triangles()
     mesh.remove_duplicated_vertices()
     mesh.remove_non_manifold_edges()
+    mesh = mesh.filter_smooth_taubin(number_of_iterations=5)
 
     if len(mesh.triangles) == 0:
         raise ValueError("Open3D Poisson reconstruction produced an empty mesh.")
@@ -385,7 +401,11 @@ def _finalize_trimesh_and_export(
     if len(mesh.faces) == 0:
         raise ValueError("Generated mesh contains no faces.")
 
+    trimesh.repair.fill_holes(mesh)
     trimesh.repair.fix_normals(mesh)
+    signed = float(np.mean(np.sum(mesh.face_normals * (mesh.triangles_center - mesh.centroid), axis=1)))
+    if signed < 0:
+        mesh.invert()
 
     # VGGT uses Y-down camera coordinates (+Z forward); flip Y/Z so model stands upright (+Y up)
     mesh.apply_scale([1.0, -1.0, -1.0])
