@@ -20,9 +20,8 @@ from rembg import new_session, remove
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent
-VGGT_REPO_DIR = BACKEND_DIR / "vggt"
-if VGGT_REPO_DIR.exists() and str(VGGT_REPO_DIR) not in sys.path:
-    sys.path.insert(0, str(VGGT_REPO_DIR))
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 from vggt.models.vggt import VGGT  # noqa: E402
 from vggt.utils.load_fn import load_and_preprocess_images  # noqa: E402
