@@ -1,10 +1,12 @@
 # Python & virtual environment
+venv/
 backend/venv/
 backend/.venv/
 backend/__pycache__/
 __pycache__/
 *.py[cod]
 .env
+backend/vggt/
 
 # File sementara hasil scan & upload
 backend/uploads/*

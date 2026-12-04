@@ -1,0 +1,288 @@
+"""3D reconstruction pipeline: rembg -> VGGT -> Open3D -> Trimesh (.stl)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import open3d as o3d
+import torch
+import trimesh
+from PIL import Image, ImageOps
+from rembg import new_session, remove
+
+logger = logging.getLogger(__name__)
+
+BACKEND_DIR = Path(__file__).resolve().parent
+VGGT_REPO_DIR = BACKEND_DIR / "vggt"
+if VGGT_REPO_DIR.exists() and str(VGGT_REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(VGGT_REPO_DIR))
+
+from vggt.models.vggt import VGGT  # noqa: E402
+from vggt.utils.load_fn import load_and_preprocess_images  # noqa: E402
+
+MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
+REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2net")
+TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "1024"))
+TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
+
+_model_lock = threading.Lock()
+_vggt_model: VGGT | None = None
+_vggt_device: str | None = None
+_rembg_session = None
+
+
+def get_device() -> str:
+    """Return compute device ('cuda' when available, otherwise 'cpu')."""
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def get_rembg_session():
+    """Return lazily initialized rembg session."""
+    global _rembg_session
+    with _model_lock:
+        if _rembg_session is None:
+            logger.info("Loading rembg session (%s)...", REMBG_MODEL_NAME)
+            _rembg_session = new_session(REMBG_MODEL_NAME)
+        return _rembg_session
+
+
+def get_vggt_model() -> tuple[VGGT, str]:
+    """Return lazily initialized VGGT model and its device."""
+    global _vggt_model, _vggt_device
+    with _model_lock:
+        if _vggt_model is None:
+            device = get_device()
+            logger.info("Loading VGGT model (%s) on %s...", MODEL_ID, device)
+            model = VGGT.from_pretrained(MODEL_ID)
+            model.eval()
+            model = model.to(device)
+            _vggt_model = model
+            _vggt_device = device
+        assert _vggt_device is not None
+        return _vggt_model, _vggt_device
+
+
+def _resize_for_rembg(img: Image.Image, max_side: int = TARGET_INPUT_MAX_PX) -> Image.Image:
+    """Apply EXIF orientation and cap maximum image dimension."""
+    img = ImageOps.exif_transpose(img)
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return img
+
+
+def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = 518) -> np.ndarray:
+    """Resize and pad an alpha channel identically to VGGT's mode='pad' preprocessing."""
+    width, height = alpha.size
+    if width >= height:
+        new_width = target_size
+        new_height = round(height * (new_width / width) / 14) * 14
+    else:
+        new_height = target_size
+        new_width = round(width * (new_height / height) / 14) * 14
+
+    resized = alpha.resize((new_width, new_height), Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.uint8) > 127
+
+    h_pad = target_size - arr.shape[0]
+    w_pad = target_size - arr.shape[1]
+    pad_top = max(0, h_pad // 2)
+    pad_bottom = max(0, h_pad - pad_top)
+    pad_left = max(0, w_pad // 2)
+    pad_right = max(0, w_pad - pad_left)
+
+    if h_pad > 0 or w_pad > 0:
+        arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
+    return arr
+
+
+def _remove_background_batch(
+    image_paths: list[Path],
+    work_dir: Path,
+) -> tuple[list[str], np.ndarray]:
+    """Run rembg on input photos, saving clean PNGs and returning (S, 518, 518) foreground masks."""
+    session = get_rembg_session()
+    cleaned_paths: list[str] = []
+    fg_masks: list[np.ndarray] = []
+
+    for idx, src_path in enumerate(image_paths):
+        with Image.open(src_path) as raw_img:
+            prepped = _resize_for_rembg(raw_img).convert("RGBA")
+        cutout = remove(prepped, session=session)
+        if not isinstance(cutout, Image.Image):
+            cutout = Image.fromarray(cutout)
+        cutout = cutout.convert("RGBA")
+
+        out_png = work_dir / f"clean_{idx:02d}.png"
+        cutout.save(out_png, format="PNG")
+        cleaned_paths.append(str(out_png))
+
+        alpha_channel = cutout.getchannel("A")
+        fg_masks.append(_pad_alpha_mask_like_vggt(alpha_channel, target_size=518))
+
+    return cleaned_paths, np.stack(fg_masks, axis=0)
+
+
+def _extract_point_cloud(
+    world_points: np.ndarray,
+    world_points_conf: np.ndarray,
+    colors_rgb: np.ndarray,
+    fg_masks: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter VGGT world_points using foreground mask, finiteness, and confidence percentile."""
+    pts = world_points.reshape(-1, 3)
+    conf = world_points_conf.reshape(-1)
+    cols = colors_rgb.reshape(-1, 3)
+
+    finite_mask = np.isfinite(pts).all(axis=1) & np.isfinite(conf) & (conf > 1e-4)
+
+    if fg_masks.shape == world_points_conf.shape:
+        fg_flat = fg_masks.reshape(-1)
+        # Fallback if rembg removed virtually everything
+        if np.count_nonzero(fg_flat & finite_mask) >= 500:
+            finite_mask = finite_mask & fg_flat
+
+    valid_conf = conf[finite_mask]
+    if valid_conf.size < 200:
+        raise ValueError("Insufficient valid 3D points reconstructed from input images.")
+
+    conf_threshold = float(np.percentile(valid_conf, 25.0))
+    keep_mask = finite_mask & (conf >= conf_threshold)
+
+    filtered_pts = pts[keep_mask].astype(np.float64)
+    filtered_cols = cols[keep_mask].astype(np.float64)
+    if filtered_pts.shape[0] < 200:
+        raise ValueError("Too few high-confidence 3D points after filtering.")
+
+    return filtered_pts, filtered_cols
+
+
+def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.geometry.TriangleMesh:
+    """Clean point cloud and reconstruct a watertight-oriented mesh via Open3D Poisson."""
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(points)
+    pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0.0, 1.0))
+
+    if len(pcd.points) > 120_000:
+        bbox = pcd.get_axis_aligned_bounding_box()
+        diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
+        pcd = pcd.voxel_down_sample(voxel_size=diag / 160.0)
+
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+    if len(pcd.points) < 100:
+        raise ValueError("Point cloud became too sparse after outlier removal.")
+
+    bbox = pcd.get_axis_aligned_bounding_box()
+    diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
+    pcd.estimate_normals(
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.035, max_nn=30)
+    )
+    try:
+        pcd.orient_normals_consistent_tangent_plane(k=15)
+    except Exception:
+        pcd.orient_normals_towards_camera_location(camera_location=bbox.get_center() + np.array([0.0, 0.0, diag]))
+
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=8)
+    densities_arr = np.asarray(densities)
+    if densities_arr.size > 0:
+        remove_mask = densities_arr < float(np.quantile(densities_arr, 0.12))
+        if np.count_nonzero(~remove_mask) > 100:
+            mesh.remove_vertices_by_mask(remove_mask)
+
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_non_manifold_edges()
+
+    if len(mesh.triangles) == 0:
+        raise ValueError("Open3D Poisson reconstruction produced an empty mesh.")
+    return mesh
+
+
+def _finalize_trimesh_and_export(
+    o3d_mesh: o3d.geometry.TriangleMesh,
+    output_stl_path: Path,
+    target_size_mm: float = TARGET_MODEL_MM,
+) -> dict:
+    """Convert Open3D mesh to Trimesh, keep main component, scale to mm, and export .stl."""
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray(o3d_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(o3d_mesh.triangles, dtype=np.int64),
+        process=True,
+    )
+
+    components = mesh.split(only_watertight=False)
+    if len(components) > 1:
+        mesh = max(components, key=lambda c: len(c.faces))
+
+    if len(mesh.faces) == 0:
+        raise ValueError("Generated mesh contains no faces.")
+
+    trimesh.repair.fix_normals(mesh)
+
+    # VGGT uses Y-down camera coordinates (+Z forward); flip Y/Z so model stands upright (+Y up)
+    mesh.apply_scale([1.0, -1.0, -1.0])
+
+    extents = mesh.extents
+    max_extent = float(np.max(extents))
+    if max_extent > 0:
+        mesh.apply_scale(target_size_mm / max_extent)
+
+    bounds = mesh.bounds
+    center_xz = (bounds[0] + bounds[1]) / 2.0
+    mesh.apply_translation([-center_xz[0], -bounds[0][1], -center_xz[2]])
+
+    output_stl_path.parent.mkdir(parents=True, exist_ok=True)
+    mesh.export(str(output_stl_path), file_type="stl")
+
+    final_extents = mesh.extents
+    return {
+        "stl_path": str(output_stl_path),
+        "dimensions_mm": {
+            "x": round(float(final_extents[0]), 1),
+            "y": round(float(final_extents[1]), 1),
+            "z": round(float(final_extents[2]), 1),
+        },
+        "vertex_count": int(len(mesh.vertices)),
+        "face_count": int(len(mesh.faces)),
+    }
+
+
+def process_images_to_stl(
+    image_paths: Iterable[str | Path],
+    output_stl_path: str | Path,
+) -> dict:
+    """Run full local pipeline: rembg -> VGGT -> Open3D -> Trimesh (.stl)."""
+    src_paths = [Path(p) for p in image_paths]
+    if not src_paths:
+        raise ValueError("At least one image path is required.")
+
+    out_path = Path(output_stl_path)
+
+    with tempfile.TemporaryDirectory(prefix="vggt_work_") as tmp_dir:
+        cleaned_paths, fg_masks = _remove_background_batch(src_paths, Path(tmp_dir))
+
+        model, device = get_vggt_model()
+        images_tensor = load_and_preprocess_images(cleaned_paths, mode="pad").to(device)
+
+        with torch.no_grad():
+            predictions = model(images_tensor)
+
+        world_points = predictions["world_points"].squeeze(0).detach().cpu().numpy()
+        world_points_conf = predictions["world_points_conf"].squeeze(0).detach().cpu().numpy()
+        colors_rgb = images_tensor.permute(0, 2, 3, 1).detach().cpu().numpy()
+
+    points, colors = _extract_point_cloud(
+        world_points=world_points,
+        world_points_conf=world_points_conf,
+        colors_rgb=colors_rgb,
+        fg_masks=fg_masks,
+    )
+    o3d_mesh = _point_cloud_to_open3d_mesh(points, colors)
+    return _finalize_trimesh_and_export(o3d_mesh, out_path)
