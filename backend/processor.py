@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import sys
@@ -60,21 +61,44 @@ def get_rembg_session():
         return _rembg_session
 
 
+def _load_weights_streaming(model: VGGT, weights_path: Path, device: str) -> None:
+    """Stream safetensors parameters in-place to avoid doubling peak memory during load."""
+    from safetensors import safe_open
+
+    params = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+    with torch.no_grad(), safe_open(str(weights_path), framework="pt", device=device) as f:
+        for key in f.keys():
+            if key in params:
+                params[key].copy_(f.get_tensor(key))
+            elif key in buffers:
+                buffers[key].copy_(f.get_tensor(key))
+    del params, buffers
+    gc.collect()
+
+
 def get_vggt_model() -> tuple[VGGT, str]:
     """Return lazily initialized VGGT model and its device."""
     global _vggt_model, _vggt_device
     with _model_lock:
         if _vggt_model is None:
             device = get_device()
+            # Only point_head is needed for world_points reconstruction; skip unused heads to save RAM.
+            vggt_kwargs = {
+                "img_size": 518,
+                "patch_size": 14,
+                "embed_dim": 1024,
+                "enable_camera": False,
+                "enable_depth": False,
+                "enable_track": False,
+            }
             if LOCAL_WEIGHTS_PATH.is_file():
-                from safetensors.torch import load_model
-
                 logger.info("Loading VGGT model from %s on %s...", LOCAL_WEIGHTS_PATH, device)
-                model = VGGT(img_size=518, patch_size=14, embed_dim=1024)
-                load_model(model, str(LOCAL_WEIGHTS_PATH), strict=False, device=device)
+                model = VGGT(**vggt_kwargs)
+                _load_weights_streaming(model, LOCAL_WEIGHTS_PATH, device=device)
             else:
                 logger.info("Loading VGGT model (%s) on %s...", MODEL_ID, device)
-                model = VGGT.from_pretrained(MODEL_ID)
+                model = VGGT.from_pretrained(MODEL_ID, **vggt_kwargs)
                 model = model.to(device)
             model.eval()
             _vggt_model = model
