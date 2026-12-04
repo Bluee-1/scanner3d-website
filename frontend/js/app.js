@@ -6,7 +6,7 @@ const API_BASE = 'http://localhost:8000';
 const USE_MOCK = false;
 
 const POLL_INTERVAL_MS = 3000;
-const MAX_POLL_ATTEMPTS = 40; // ~2 menit
+const MAX_POLL_ATTEMPTS = 300; // ~15 menit (aman untuk inferensi CPU / preload pertama)
 
 const captureSec = document.getElementById('capture-section');
 const loadingSec = document.getElementById('loading-section');
@@ -85,7 +85,9 @@ document.getElementById('btn-process').addEventListener('click', async () => {
         const data = await statusRes.json();
 
         if (data.status === 'processing' || data.status === 'queued' || data.status === 'pending') {
-          statusText.textContent = `Processing your 3D model... (${attempts * 3}s)`;
+          statusText.textContent = data.message
+            ? `${data.message} (${attempts * 3}s)`
+            : `Processing your 3D model... (${attempts * 3}s)`;
           return;
         }
 
