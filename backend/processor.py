@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -61,18 +63,56 @@ def get_rembg_session():
         return _rembg_session
 
 
-def _load_weights_streaming(model: VGGT, weights_path: Path, device: str) -> None:
-    """Stream safetensors parameters in-place to avoid doubling peak memory during load."""
-    from safetensors import safe_open
+_SAFETENSORS_DTYPES = {
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F64": torch.float64,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
 
+
+def _load_weights_streaming(model: VGGT, weights_path: Path, device: str) -> None:
+    """Stream safetensors tensors via buffered file reads to avoid 5 GB Windows mmap limits."""
     params = dict(model.named_parameters())
     buffers = dict(model.named_buffers())
-    with torch.no_grad(), safe_open(str(weights_path), framework="pt", device=device) as f:
-        for key in f.keys():
-            if key in params:
-                params[key].copy_(f.get_tensor(key))
-            elif key in buffers:
-                buffers[key].copy_(f.get_tensor(key))
+
+    with open(weights_path, "rb") as fh:
+        header_bytes = fh.read(8)
+        if len(header_bytes) != 8:
+            raise EOFError(f"Invalid safetensors file header: {weights_path}")
+        header_len = struct.unpack("<Q", header_bytes)[0]
+        header = json.loads(fh.read(header_len).decode("utf-8"))
+        data_start = 8 + header_len
+
+        with torch.no_grad():
+            for key, meta in header.items():
+                if key == "__metadata__":
+                    continue
+                target = params.get(key)
+                if target is None:
+                    target = buffers.get(key)
+                if target is None:
+                    continue
+
+                dtype = _SAFETENSORS_DTYPES[meta["dtype"]]
+                begin, end = meta["data_offsets"]
+                size = end - begin
+                if size == 0:
+                    tensor = torch.empty(meta["shape"], dtype=dtype)
+                else:
+                    fh.seek(data_start + begin)
+                    buf = bytearray(size)
+                    if fh.readinto(buf) != size:
+                        raise EOFError(f"Truncated tensor '{key}' in {weights_path}")
+                    tensor = torch.frombuffer(buf, dtype=dtype).reshape(meta["shape"])
+                target.copy_(tensor.to(device) if device != "cpu" else tensor)
+
     del params, buffers
     gc.collect()
 
@@ -83,23 +123,24 @@ def get_vggt_model() -> tuple[VGGT, str]:
     with _model_lock:
         if _vggt_model is None:
             device = get_device()
+            weights_path = LOCAL_WEIGHTS_PATH
+            if not weights_path.is_file():
+                from huggingface_hub import hf_hub_download
+
+                logger.info("Downloading/resolving VGGT weights (%s)...", MODEL_ID)
+                weights_path = Path(hf_hub_download(repo_id=MODEL_ID, filename="model.safetensors"))
+
             # Only point_head is needed for world_points reconstruction; skip unused heads to save RAM.
-            vggt_kwargs = {
-                "img_size": 518,
-                "patch_size": 14,
-                "embed_dim": 1024,
-                "enable_camera": False,
-                "enable_depth": False,
-                "enable_track": False,
-            }
-            if LOCAL_WEIGHTS_PATH.is_file():
-                logger.info("Loading VGGT model from %s on %s...", LOCAL_WEIGHTS_PATH, device)
-                model = VGGT(**vggt_kwargs)
-                _load_weights_streaming(model, LOCAL_WEIGHTS_PATH, device=device)
-            else:
-                logger.info("Loading VGGT model (%s) on %s...", MODEL_ID, device)
-                model = VGGT.from_pretrained(MODEL_ID, **vggt_kwargs)
-                model = model.to(device)
+            logger.info("Loading VGGT model from %s on %s...", weights_path, device)
+            model = VGGT(
+                img_size=518,
+                patch_size=14,
+                embed_dim=1024,
+                enable_camera=False,
+                enable_depth=False,
+                enable_track=False,
+            )
+            _load_weights_streaming(model, weights_path, device=device)
             model.eval()
             _vggt_model = model
             _vggt_device = device
