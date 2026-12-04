@@ -20,6 +20,8 @@ from rembg import new_session, remove
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent
+os.environ.setdefault("HF_HOME", str(BACKEND_DIR / ".cache" / "huggingface"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 

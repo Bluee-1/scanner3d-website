@@ -6,6 +6,7 @@ backend/__pycache__/
 __pycache__/
 *.py[cod]
 .env
+backend/.cache/
 
 # File sementara hasil scan & upload
 backend/uploads/*
