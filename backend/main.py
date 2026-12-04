@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import shutil
 import threading
@@ -16,9 +17,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 try:
-    from backend.processor import process_images_to_stl
+    from backend.processor import process_images_to_stl, warmup_models
 except ImportError:
-    from processor import process_images_to_stl
+    from processor import process_images_to_stl, warmup_models
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -31,11 +32,13 @@ OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MAX_IMAGES_PER_SCAN = 4
+PRELOAD_MODELS = os.getenv("PRELOAD_MODELS", "1").lower() not in {"0", "false", "no"}
 
 _job_queue: queue.Queue[str | None] = queue.Queue()
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _worker_thread: threading.Thread | None = None
+_model_status = "idle"
 
 
 def _process_job(job_id: str) -> None:
@@ -45,14 +48,25 @@ def _process_job(job_id: str) -> None:
         if job is None:
             return
         job["status"] = "processing"
+        job["message"] = "Starting 3D scan pipeline..."
         image_paths = list(job["image_paths"])
         output_stl = Path(job["output_stl"])
         upload_dir = Path(job["upload_dir"])
 
+    def _on_progress(message: str) -> None:
+        with _jobs_lock:
+            if job_id in _jobs:
+                _jobs[job_id]["message"] = message
+
     try:
-        result = process_images_to_stl(image_paths=image_paths, output_stl_path=output_stl)
+        result = process_images_to_stl(
+            image_paths=image_paths,
+            output_stl_path=output_stl,
+            on_progress=_on_progress,
+        )
         with _jobs_lock:
             _jobs[job_id]["status"] = "completed"
+            _jobs[job_id]["message"] = "3D model ready."
             _jobs[job_id]["dimensions_mm"] = result["dimensions_mm"]
             _jobs[job_id]["vertex_count"] = result["vertex_count"]
             _jobs[job_id]["face_count"] = result["face_count"]
@@ -60,13 +74,25 @@ def _process_job(job_id: str) -> None:
         logger.exception("Scan job %s failed", job_id)
         with _jobs_lock:
             _jobs[job_id]["status"] = "failed"
+            _jobs[job_id]["message"] = "Processing failed."
             _jobs[job_id]["error"] = str(exc)
     finally:
         shutil.rmtree(upload_dir, ignore_errors=True)
 
 
 def _worker_loop() -> None:
-    """Process queued scan jobs sequentially to protect CPU/RAM."""
+    """Preload models in the background, then process queued scan jobs sequentially."""
+    global _model_status
+    if PRELOAD_MODELS:
+        _model_status = "loading"
+        try:
+            warmup_models()
+            _model_status = "ready"
+            logger.info("Background model preload complete.")
+        except Exception:
+            _model_status = "error"
+            logger.exception("Background model preload failed; will retry on first scan.")
+
     while True:
         job_id = _job_queue.get()
         try:
@@ -107,8 +133,8 @@ app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
 @app.get("/")
 @app.get("/health")
 def health_check() -> dict[str, str]:
-    """Return basic service health status."""
-    return {"status": "ok"}
+    """Return service health and background model preload status."""
+    return {"status": "ok", "models": _model_status}
 
 
 @app.post("/api/scan")
@@ -154,6 +180,7 @@ async def create_scan(images: list[UploadFile] = File(...)) -> dict[str, str]:
     with _jobs_lock:
         _jobs[job_id] = {
             "status": "queued",
+            "message": "Queued for processing...",
             "image_paths": saved_paths,
             "upload_dir": str(job_upload_dir),
             "output_stl": str(output_stl),
@@ -175,16 +202,22 @@ def get_scan_status(job_id: str) -> dict[str, Any]:
 
         status = job["status"]
         if status in ("queued", "processing"):
-            return {"job_id": job_id, "status": status}
+            return {
+                "job_id": job_id,
+                "status": status,
+                "message": job.get("message"),
+            }
         if status == "completed":
             return {
                 "job_id": job_id,
                 "status": "completed",
+                "message": job.get("message"),
                 "files": {"stl_url": f"/outputs/{job_id}.stl"},
                 "dimensions_mm": job["dimensions_mm"],
             }
         return {
             "job_id": job_id,
             "status": "failed",
+            "message": job.get("message"),
             "error": job.get("error") or "Processing failed.",
         }

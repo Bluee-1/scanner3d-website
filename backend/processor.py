@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 import open3d as o3d
@@ -27,8 +27,8 @@ from vggt.models.vggt import VGGT  # noqa: E402
 from vggt.utils.load_fn import load_and_preprocess_images  # noqa: E402
 
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
-REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2net")
-TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "1024"))
+REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2netp")
+TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "768"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -68,6 +68,12 @@ def get_vggt_model() -> tuple[VGGT, str]:
         return _vggt_model, _vggt_device
 
 
+def warmup_models() -> None:
+    """Preload rembg and VGGT weights into cache and RAM."""
+    get_rembg_session()
+    get_vggt_model()
+
+
 def _resize_for_rembg(img: Image.Image, max_side: int = TARGET_INPUT_MAX_PX) -> Image.Image:
     """Apply EXIF orientation and cap maximum image dimension."""
     img = ImageOps.exif_transpose(img)
@@ -104,13 +110,17 @@ def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = 518) -> np.
 def _remove_background_batch(
     image_paths: list[Path],
     work_dir: Path,
+    on_progress: Callable[[str], None] | None = None,
 ) -> tuple[list[str], np.ndarray]:
     """Run rembg on input photos, saving clean PNGs and returning (S, 518, 518) foreground masks."""
     session = get_rembg_session()
     cleaned_paths: list[str] = []
     fg_masks: list[np.ndarray] = []
+    total = len(image_paths)
 
     for idx, src_path in enumerate(image_paths):
+        if on_progress is not None:
+            on_progress(f"Removing background ({idx + 1}/{total})...")
         with Image.open(src_path) as raw_img:
             prepped = _resize_for_rembg(raw_img).convert("RGBA")
         cutout = remove(prepped, session=session)
@@ -256,6 +266,7 @@ def _finalize_trimesh_and_export(
 def process_images_to_stl(
     image_paths: Iterable[str | Path],
     output_stl_path: str | Path,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict:
     """Run full local pipeline: rembg -> VGGT -> Open3D -> Trimesh (.stl)."""
     src_paths = [Path(p) for p in image_paths]
@@ -264,10 +275,19 @@ def process_images_to_stl(
 
     out_path = Path(output_stl_path)
 
-    with tempfile.TemporaryDirectory(prefix="vggt_work_") as tmp_dir:
-        cleaned_paths, fg_masks = _remove_background_batch(src_paths, Path(tmp_dir))
+    def _report(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
 
+    with tempfile.TemporaryDirectory(prefix="vggt_work_") as tmp_dir:
+        _report("Loading background removal model...")
+        cleaned_paths, fg_masks = _remove_background_batch(
+            src_paths, Path(tmp_dir), on_progress=on_progress
+        )
+
+        _report("Loading VGGT 3D model...")
         model, device = get_vggt_model()
+        _report("Running VGGT 3D reconstruction...")
         images_tensor = load_and_preprocess_images(cleaned_paths, mode="pad").to(device)
 
         with torch.no_grad():
@@ -277,11 +297,20 @@ def process_images_to_stl(
         world_points_conf = predictions["world_points_conf"].squeeze(0).detach().cpu().numpy()
         colors_rgb = images_tensor.permute(0, 2, 3, 1).detach().cpu().numpy()
 
+    _report("Filtering 3D points...")
     points, colors = _extract_point_cloud(
         world_points=world_points,
         world_points_conf=world_points_conf,
         colors_rgb=colors_rgb,
         fg_masks=fg_masks,
     )
+    _report("Reconstructing surface mesh (Open3D)...")
     o3d_mesh = _point_cloud_to_open3d_mesh(points, colors)
+    _report("Exporting .STL (Trimesh)...")
     return _finalize_trimesh_and_export(o3d_mesh, out_path)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    warmup_models()
+    print("VGGT and rembg models are cached and ready.")
