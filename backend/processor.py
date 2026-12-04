@@ -22,15 +22,18 @@ logger = logging.getLogger(__name__)
 BACKEND_DIR = Path(__file__).resolve().parent
 os.environ.setdefault("HF_HOME", str(BACKEND_DIR / ".cache" / "huggingface"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from torchvision import transforms as TF  # noqa: E402
 from vggt.models.vggt import VGGT  # noqa: E402
-from vggt.utils.load_fn import load_and_preprocess_images  # noqa: E402
 
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
 REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "u2netp")
-TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "768"))
+TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "512"))
+VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "336"))
+POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "7"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -84,15 +87,15 @@ def _resize_for_rembg(img: Image.Image, max_side: int = TARGET_INPUT_MAX_PX) -> 
     return img
 
 
-def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = 518) -> np.ndarray:
+def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = VGGT_TARGET_SIZE) -> np.ndarray:
     """Resize and pad an alpha channel identically to VGGT's mode='pad' preprocessing."""
     width, height = alpha.size
     if width >= height:
         new_width = target_size
-        new_height = round(height * (new_width / width) / 14) * 14
+        new_height = max(14, round(height * (new_width / width) / 14) * 14)
     else:
         new_height = target_size
-        new_width = round(width * (new_height / height) / 14) * 14
+        new_width = max(14, round(width * (new_height / height) / 14) * 14)
 
     resized = alpha.resize((new_width, new_height), Image.Resampling.BILINEAR)
     arr = np.asarray(resized, dtype=np.uint8) > 127
@@ -107,6 +110,47 @@ def _pad_alpha_mask_like_vggt(alpha: Image.Image, target_size: int = 518) -> np.
     if h_pad > 0 or w_pad > 0:
         arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
     return arr
+
+
+def _preprocess_images_for_vggt(
+    image_paths: list[str],
+    target_size: int = VGGT_TARGET_SIZE,
+) -> torch.Tensor:
+    """Pad and resize RGBA/RGB images to target_size x target_size (divisible by 14) for VGGT."""
+    to_tensor = TF.ToTensor()
+    tensors: list[torch.Tensor] = []
+
+    for path in image_paths:
+        with Image.open(path) as img:
+            if img.mode == "RGBA":
+                bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+                img = Image.alpha_composite(bg, img)
+            img = img.convert("RGB")
+            width, height = img.size
+
+            if width >= height:
+                new_width = target_size
+                new_height = max(14, round(height * (new_width / width) / 14) * 14)
+            else:
+                new_height = target_size
+                new_width = max(14, round(width * (new_height / height) / 14) * 14)
+
+            img = img.resize((new_width, new_height), Image.Resampling.BICUBIC)
+            tensor = to_tensor(img)
+
+        h_pad = target_size - tensor.shape[1]
+        w_pad = target_size - tensor.shape[2]
+        if h_pad > 0 or w_pad > 0:
+            pad_top = h_pad // 2
+            pad_bottom = h_pad - pad_top
+            pad_left = w_pad // 2
+            pad_right = w_pad - pad_left
+            tensor = torch.nn.functional.pad(
+                tensor, (pad_left, pad_right, pad_top, pad_bottom), mode="constant", value=1.0
+            )
+        tensors.append(tensor)
+
+    return torch.stack(tensors, dim=0)
 
 
 def _remove_background_batch(
@@ -135,7 +179,7 @@ def _remove_background_batch(
         cleaned_paths.append(str(out_png))
 
         alpha_channel = cutout.getchannel("A")
-        fg_masks.append(_pad_alpha_mask_like_vggt(alpha_channel, target_size=518))
+        fg_masks.append(_pad_alpha_mask_like_vggt(alpha_channel, target_size=VGGT_TARGET_SIZE))
 
     return cleaned_paths, np.stack(fg_masks, axis=0)
 
@@ -199,7 +243,9 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
     except Exception:
         pcd.orient_normals_towards_camera_location(camera_location=bbox.get_center() + np.array([0.0, 0.0, diag]))
 
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd, depth=8)
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pcd, depth=POISSON_DEPTH
+    )
     densities_arr = np.asarray(densities)
     if densities_arr.size > 0:
         remove_mask = densities_arr < float(np.quantile(densities_arr, 0.12))
@@ -290,7 +336,7 @@ def process_images_to_stl(
         _report("Loading VGGT 3D model...")
         model, device = get_vggt_model()
         _report("Running VGGT 3D reconstruction...")
-        images_tensor = load_and_preprocess_images(cleaned_paths, mode="pad").to(device)
+        images_tensor = _preprocess_images_for_vggt(cleaned_paths, target_size=VGGT_TARGET_SIZE).to(device)
 
         with torch.no_grad():
             predictions = model(images_tensor)
