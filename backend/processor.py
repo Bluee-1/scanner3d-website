@@ -34,6 +34,7 @@ if str(BACKEND_DIR) not in sys.path:
 from rembg import new_session, remove  # noqa: E402
 from torchvision import transforms as TF  # noqa: E402
 from vggt.models.vggt import VGGT  # noqa: E402
+from vggt.utils.pose_enc import pose_encoding_to_extri_intri  # noqa: E402
 
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
 LOCAL_WEIGHTS_PATH = Path(
@@ -42,7 +43,7 @@ LOCAL_WEIGHTS_PATH = Path(
 REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "isnet-general-use")
 TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "768"))
 VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "518"))
-POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "8"))
+POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "6"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -133,13 +134,13 @@ def get_vggt_model() -> tuple[VGGT, str]:
                 logger.info("Downloading/resolving VGGT weights (%s)...", MODEL_ID)
                 weights_path = Path(hf_hub_download(repo_id=MODEL_ID, filename="model.safetensors"))
 
-            # Only point_head is needed for world_points reconstruction; skip unused heads to save RAM.
+            # Camera poses provide an up direction for orienting the reconstructed mesh.
             logger.info("Loading VGGT model from %s on %s...", weights_path, device)
             model = VGGT(
                 img_size=518,
                 patch_size=14,
                 embed_dim=1024,
-                enable_camera=False,
+                enable_camera=True,
                 enable_depth=False,
                 enable_track=False,
             )
@@ -424,7 +425,27 @@ def _rotation_between(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return np.eye(3)
 
 
-def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.geometry.TriangleMesh:
+def _estimate_world_up(extrinsics: np.ndarray) -> np.ndarray:
+    """Estimate world up from camera poses, assuming input cameras are held upright."""
+    rotations = extrinsics[:, :3, :3]
+    camera_up = np.array([0.0, -1.0, 0.0])
+    world_ups = np.einsum("sji,j->si", rotations, camera_up)
+    valid = np.isfinite(world_ups).all(axis=1)
+    if not np.any(valid):
+        raise ValueError("Could not estimate model orientation from camera poses.")
+
+    up_vec = np.mean(world_ups[valid], axis=0)
+    up_norm = float(np.linalg.norm(up_vec))
+    if up_norm < 1e-6:
+        raise ValueError("Camera poses disagree on the model's up direction.")
+    return up_vec / up_norm
+
+
+def _point_cloud_to_open3d_mesh(
+    points: np.ndarray,
+    colors: np.ndarray,
+    camera_up_vec: np.ndarray | None = None,
+) -> o3d.geometry.TriangleMesh:
     """Clean point cloud, close unphotographed base openings, and build a smooth Poisson mesh."""
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
@@ -458,7 +479,7 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
     mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.045)
 
     cap_result = _synthesize_base_cap_points(_to_largest_trimesh(mesh), center)
-    up_vec = None
+    up_vec = camera_up_vec
     if cap_result is not None:
         cap_pts, cap_normals, up_vec = cap_result
         pcd_closed = o3d.geometry.PointCloud()
@@ -469,7 +490,7 @@ def _point_cloud_to_open3d_mesh(points: np.ndarray, colors: np.ndarray) -> o3d.g
         )
         mesh = _clean_o3d_mesh(mesh)
 
-    mesh = mesh.filter_smooth_taubin(number_of_iterations=18)
+    mesh = mesh.filter_smooth_taubin(number_of_iterations=40)
     if up_vec is not None:
         # Rotate up_vec to -Y in VGGT space so _finalize_trimesh_and_export's Y/Z flip places base flat at +Y up.
         mesh.rotate(_rotation_between(up_vec, np.array([0.0, -1.0, 0.0])), center=(0.0, 0.0, 0.0))
@@ -496,7 +517,7 @@ def _finalize_trimesh_and_export(
     if signed < 0:
         mesh.invert()
 
-    # VGGT uses Y-down camera coordinates (+Z forward); flip Y/Z so model stands upright (+Y up)
+    # Preserve the camera/base-cap up direction while converting VGGT's Y-down frame.
     mesh.apply_scale([1.0, -1.0, -1.0])
 
     extents = mesh.extents
@@ -515,9 +536,9 @@ def _finalize_trimesh_and_export(
     return {
         "stl_path": str(output_stl_path),
         "dimensions_mm": {
-            "x": round(float(final_extents[0]), 1),
-            "y": round(float(final_extents[1]), 1),
-            "z": round(float(final_extents[2]), 1),
+            "length": round(float(final_extents[0]), 1),
+            "width": round(float(final_extents[2]), 1),
+            "height": round(float(final_extents[1]), 1),
         },
         "vertex_count": int(len(mesh.vertices)),
         "face_count": int(len(mesh.faces)),
@@ -553,9 +574,14 @@ def process_images_to_stl(
 
         with torch.no_grad():
             predictions = model(images_tensor)
+            extrinsics, _ = pose_encoding_to_extri_intri(
+                predictions["pose_enc"], images_tensor.shape[-2:]
+            )
 
         world_points = predictions["world_points"].squeeze(0).detach().cpu().numpy()
         world_points_conf = predictions["world_points_conf"].squeeze(0).detach().cpu().numpy()
+        extrinsics = extrinsics.squeeze(0).detach().cpu().numpy()
+        camera_up_vec = _estimate_world_up(extrinsics)
         colors_rgb = images_tensor.permute(0, 2, 3, 1).detach().cpu().numpy()
 
     _report("Filtering 3D points...")
@@ -566,7 +592,7 @@ def process_images_to_stl(
         fg_masks=fg_masks,
     )
     _report("Reconstructing surface mesh (Open3D)...")
-    o3d_mesh = _point_cloud_to_open3d_mesh(points, colors)
+    o3d_mesh = _point_cloud_to_open3d_mesh(points, colors, camera_up_vec=camera_up_vec)
     _report("Exporting .STL (Trimesh)...")
     return _finalize_trimesh_and_export(o3d_mesh, out_path)
 

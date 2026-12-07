@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
 let scene, camera, renderer, controls, currentMesh;
 let isWireframe = false;
@@ -104,6 +105,8 @@ function useFallbackGeometry() {
 function applyGeometryToScene(geometry) {
   if (currentMesh) scene.remove(currentMesh);
 
+  geometry.deleteAttribute('normal');
+  geometry = mergeVertices(geometry);
   geometry.computeVertexNormals();
   geometry.computeBoundingBox();
 
@@ -126,7 +129,7 @@ function applyGeometryToScene(geometry) {
 
   const dimText = document.getElementById('model-dimensions');
   if (dimText) {
-    dimText.textContent = `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} mm`;
+    dimText.textContent = `${size.x.toFixed(1)} × ${size.z.toFixed(1)} × ${size.y.toFixed(1)} mm`;
   }
 
   const maxDim = Math.max(size.x, size.y, size.z) || 50;
