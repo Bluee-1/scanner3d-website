@@ -134,10 +134,10 @@ function showResult(stlUrl, dimensionsMm) {
 
   loadSTLModel(stlUrl);
 
-  if (dimensionsMm && dimensionsMm.x != null && dimensionsMm.y != null && dimensionsMm.z != null) {
+  if (dimensionsMm && dimensionsMm.length != null && dimensionsMm.width != null && dimensionsMm.height != null) {
     const dimText = document.getElementById('model-dimensions');
     if (dimText) {
-      dimText.textContent = `${dimensionsMm.x} × ${dimensionsMm.y} × ${dimensionsMm.z} mm`;
+      dimText.textContent = `${dimensionsMm.length} × ${dimensionsMm.width} × ${dimensionsMm.height} mm`;
     }
   }
 }
