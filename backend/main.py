@@ -25,6 +25,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BACKEND_DIR.parent / "frontend"
 UPLOADS_DIR = BACKEND_DIR / "uploads"
 OUTPUTS_DIR = BACKEND_DIR / "outputs"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -130,7 +131,6 @@ app.add_middleware(
 app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
 
 
-@app.get("/")
 @app.get("/health")
 def health_check() -> dict[str, str]:
     """Return service health and background model preload status."""
@@ -224,3 +224,7 @@ def get_scan_status(job_id: str) -> dict[str, Any]:
             "message": job.get("message"),
             "error": job.get("error") or "Processing failed.",
         }
+
+
+if FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

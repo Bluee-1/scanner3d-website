@@ -1,8 +1,24 @@
 import { initCamera, getCollectedFiles, clearFiles } from './camera.js';
 import { initViewer, loadSTLModel, loadGLBModel } from './viewer.js?v=2';
 
-// Ganti ke URL backend Abror saat uji koneksi (contoh: 'http://localhost:8000' atau 'https://xxxx.trycloudflare.com')
-const API_BASE = 'http://localhost:8000';
+// Otomatis pakai origin saat disajikan lewat backend/Colab Tunnel, atau override via ?api=https://...
+function resolveApiBase() {
+  const apiParam = new URLSearchParams(window.location.search).get('api');
+  if (apiParam) {
+    return apiParam.replace(/\/+$/, '');
+  }
+  const { protocol, hostname, port, origin } = window.location;
+  if (protocol === 'http:' || protocol === 'https:') {
+    const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1';
+    if (isLocalHost && port && port !== '8000') {
+      return 'http://localhost:8000';
+    }
+    return origin;
+  }
+  return 'http://localhost:8000';
+}
+
+const API_BASE = resolveApiBase();
 const USE_MOCK = false;
 
 const POLL_INTERVAL_MS = 3000;
