@@ -497,12 +497,11 @@ def _point_cloud_to_open3d_mesh(
         mesh = _clean_o3d_mesh(mesh)
 
     mesh = mesh.filter_smooth_taubin(number_of_iterations=40)
-    if pcd.has_colors() and len(mesh.vertices) > 0:
-        pcd_pts = np.asarray(pcd.points)
-        pcd_cols = np.asarray(pcd.colors)
-        mesh_verts = np.asarray(mesh.vertices)
-        _, nn_idx = cKDTree(pcd_pts).query(mesh_verts, k=1)
-        mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(pcd_cols[nn_idx], 0.0, 1.0))
+    if len(mesh.vertices) > 0:
+        tree = cKDTree(points)
+        _, nn = tree.query(np.asarray(mesh.vertices), k=4)
+        cols = np.median(np.clip(colors, 0.0, 1.0)[nn], axis=1)
+        mesh.vertex_colors = o3d.utility.Vector3dVector(cols)
 
     if up_vec is not None:
         # Rotate up_vec to -Y in VGGT space so _finalize_trimesh_and_export's Y/Z flip places base flat at +Y up.
