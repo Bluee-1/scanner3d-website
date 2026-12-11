@@ -118,7 +118,9 @@ document.getElementById('btn-process').addEventListener('click', async () => {
 
         if (data.status === 'failed' || data.status === 'not_found') {
           stopPolling();
-          alert(`Processing failed (${data.status}). Please try again.`);
+          const detail = data.error || data.message || data.status;
+          console.error('Scan job failed:', data);
+          alert(`Processing failed: ${detail}`);
           resetView();
           return;
         }

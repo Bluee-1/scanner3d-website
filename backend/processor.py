@@ -145,6 +145,8 @@ def get_vggt_model() -> tuple[VGGT, str]:
                 enable_track=False,
             )
             _load_weights_streaming(model, weights_path, device=device)
+            if device != "cpu":
+                model.to(device)
             model.eval()
             _vggt_model = model
             _vggt_device = device
