@@ -76,7 +76,19 @@
 
       <div id="preview-grid" class="grid-4"></div>
 
-      <button id="btn-process" type="button" disabled class="btn btn-primary btn-lg btn-block">Generate 3D Model (.STL)</button>
+      <div class="meta-row">
+        <span>Output format:</span>
+        <div class="row" style="gap: 8px;">
+          <label class="btn btn-glass" style="padding: 6px 12px; font-size: 0.875rem; cursor: pointer;">
+            <input type="radio" name="output-format" value="stl" checked /> .STL
+          </label>
+          <label class="btn btn-glass" style="padding: 6px 12px; font-size: 0.875rem; cursor: pointer;">
+            <input type="radio" name="output-format" value="glb" /> .GLB (Color)
+          </label>
+        </div>
+      </div>
+
+      <button id="btn-process" type="button" disabled class="btn btn-primary btn-lg btn-block">Generate 3D Model</button>
     </section>
 
     <!-- STEP 2: PROCESSING -->
@@ -96,6 +108,7 @@
 
       <div class="row">
         <a id="btn-download-stl" download="scan_result.stl" class="btn btn-primary btn-lg grow">Download .STL</a>
+        <a id="btn-download-glb" download="scan_result.glb" class="btn btn-primary btn-lg grow hidden">Download .GLB</a>
         <button id="btn-reset" type="button" class="btn btn-glass btn-lg">Scan Again</button>
       </div>
     </section>

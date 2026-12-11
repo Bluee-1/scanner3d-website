@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
 let scene, camera, renderer, controls, currentMesh;
@@ -91,6 +92,54 @@ export function loadSTLModel(url) {
         return;
       }
       applyGeometryToScene(geometry);
+    },
+    undefined,
+    () => useFallbackGeometry()
+  );
+}
+
+export function loadGLBModel(url) {
+  const loader = new GLTFLoader();
+
+  loader.load(
+    url,
+    (gltf) => {
+      if (!gltf || !gltf.scene) {
+        useFallbackGeometry();
+        return;
+      }
+      if (currentMesh) scene.remove(currentMesh);
+
+      const model = gltf.scene;
+      model.traverse((child) => {
+        if (child.isMesh && child.material) {
+          child.material.wireframe = isWireframe;
+          if (child.geometry?.attributes?.color) {
+            child.material.vertexColors = true;
+            child.material.needsUpdate = true;
+          }
+        }
+      });
+
+      const box = new THREE.Box3().setFromObject(model);
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+
+      model.position.set(-center.x, -box.min.y, -center.z);
+      currentMesh = model;
+      scene.add(currentMesh);
+
+      const dimText = document.getElementById('model-dimensions');
+      if (dimText) {
+        dimText.textContent = `${size.x.toFixed(1)} × ${size.z.toFixed(1)} × ${size.y.toFixed(1)} mm`;
+      }
+
+      const maxDim = Math.max(size.x, size.y, size.z) || 50;
+      camera.position.set(maxDim * 1.35, maxDim * 0.95, maxDim * 1.35);
+      controls.target.set(0, size.y / 2, 0);
+      controls.update();
     },
     undefined,
     () => useFallbackGeometry()

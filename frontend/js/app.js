@@ -1,5 +1,5 @@
 import { initCamera, getCollectedFiles, clearFiles } from './camera.js';
-import { initViewer, loadSTLModel } from './viewer.js';
+import { initViewer, loadSTLModel, loadGLBModel } from './viewer.js?v=2';
 
 // Ganti ke URL backend Abror saat uji koneksi (contoh: 'http://localhost:8000' atau 'https://xxxx.trycloudflare.com')
 const API_BASE = 'http://localhost:8000';
@@ -94,7 +94,9 @@ document.getElementById('btn-process').addEventListener('click', async () => {
         if (data.status === 'completed' && data.files?.stl_url) {
           stopPolling();
           const stlUrl = buildFullUrl(data.files.stl_url);
-          showResult(stlUrl, data.dimensions_mm);
+          const glbUrl = data.files.glb_url ? buildFullUrl(data.files.glb_url) : null;
+          const selectedFormat = document.querySelector('input[name="output-format"]:checked')?.value || 'stl';
+          showResult(stlUrl, data.dimensions_mm, glbUrl, selectedFormat);
           return;
         }
 
@@ -123,16 +125,28 @@ document.getElementById('btn-process').addEventListener('click', async () => {
   }
 });
 
-function showResult(stlUrl, dimensionsMm) {
+function showResult(stlUrl, dimensionsMm, glbUrl = null, format = 'stl') {
   loadingSec.classList.add('hidden');
   viewerSec.classList.remove('hidden');
 
   const btnDownload = document.getElementById('btn-download-stl');
-  if (btnDownload) {
-    btnDownload.href = stlUrl;
-  }
+  const btnDownloadGlb = document.getElementById('btn-download-glb');
 
-  loadSTLModel(stlUrl);
+  if (format === 'glb' && glbUrl) {
+    if (btnDownload) btnDownload.classList.add('hidden');
+    if (btnDownloadGlb) {
+      btnDownloadGlb.href = glbUrl;
+      btnDownloadGlb.classList.remove('hidden');
+    }
+    loadGLBModel(glbUrl);
+  } else {
+    if (btnDownloadGlb) btnDownloadGlb.classList.add('hidden');
+    if (btnDownload) {
+      btnDownload.href = stlUrl;
+      btnDownload.classList.remove('hidden');
+    }
+    loadSTLModel(stlUrl);
+  }
 
   if (dimensionsMm && dimensionsMm.length != null && dimensionsMm.width != null && dimensionsMm.height != null) {
     const dimText = document.getElementById('model-dimensions');

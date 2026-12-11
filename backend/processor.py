@@ -19,7 +19,7 @@ import torch
 import trimesh
 from PIL import Image, ImageOps
 from scipy.ndimage import binary_erosion
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ LOCAL_WEIGHTS_PATH = Path(
 REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "isnet-general-use")
 TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "768"))
 VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "518"))
-POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "6"))
+POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "8"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -318,10 +318,10 @@ def _extract_point_cloud(
         for idx in range(world_points.shape[0]):
             frame_valid = finite_mask[idx]
             if np.any(frame_valid):
-                thr = float(np.percentile(world_points_conf[idx][frame_valid], 8.0))
+                thr = float(np.percentile(world_points_conf[idx][frame_valid], 12.0))
                 keep_mask[idx] = frame_valid & (world_points_conf[idx] >= thr)
     else:
-        thr = float(np.percentile(world_points_conf[finite_mask], 8.0))
+        thr = float(np.percentile(world_points_conf[finite_mask], 12.0))
         keep_mask = finite_mask & (world_points_conf >= thr)
 
     filtered_pts = world_points[keep_mask].astype(np.float64)
@@ -334,9 +334,15 @@ def _extract_point_cloud(
 
 def _to_largest_trimesh(o3d_mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
     """Convert an Open3D mesh to Trimesh and keep its largest connected component."""
+    vertex_colors = (
+        np.asarray(o3d_mesh.vertex_colors, dtype=np.float64)
+        if o3d_mesh.has_vertex_colors()
+        else None
+    )
     tm = trimesh.Trimesh(
         vertices=np.asarray(o3d_mesh.vertices, dtype=np.float64),
         faces=np.asarray(o3d_mesh.triangles, dtype=np.int64),
+        vertex_colors=vertex_colors,
         process=True,
     )
     comps = tm.split(only_watertight=False)
@@ -491,6 +497,13 @@ def _point_cloud_to_open3d_mesh(
         mesh = _clean_o3d_mesh(mesh)
 
     mesh = mesh.filter_smooth_taubin(number_of_iterations=40)
+    if pcd.has_colors() and len(mesh.vertices) > 0:
+        pcd_pts = np.asarray(pcd.points)
+        pcd_cols = np.asarray(pcd.colors)
+        mesh_verts = np.asarray(mesh.vertices)
+        _, nn_idx = cKDTree(pcd_pts).query(mesh_verts, k=1)
+        mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(pcd_cols[nn_idx], 0.0, 1.0))
+
     if up_vec is not None:
         # Rotate up_vec to -Y in VGGT space so _finalize_trimesh_and_export's Y/Z flip places base flat at +Y up.
         mesh.rotate(_rotation_between(up_vec, np.array([0.0, -1.0, 0.0])), center=(0.0, 0.0, 0.0))
@@ -531,10 +544,13 @@ def _finalize_trimesh_and_export(
 
     output_stl_path.parent.mkdir(parents=True, exist_ok=True)
     mesh.export(str(output_stl_path), file_type="stl")
+    output_glb_path = output_stl_path.with_suffix(".glb")
+    mesh.export(str(output_glb_path), file_type="glb")
 
     final_extents = mesh.extents
     return {
         "stl_path": str(output_stl_path),
+        "glb_path": str(output_glb_path),
         "dimensions_mm": {
             "length": round(float(final_extents[0]), 1),
             "width": round(float(final_extents[2]), 1),

@@ -212,7 +212,10 @@ def get_scan_status(job_id: str) -> dict[str, Any]:
                 "job_id": job_id,
                 "status": "completed",
                 "message": job.get("message"),
-                "files": {"stl_url": f"/outputs/{job_id}.stl"},
+                "files": {
+                    "stl_url": f"/outputs/{job_id}.stl",
+                    "glb_url": f"/outputs/{job_id}.glb",
+                },
                 "dimensions_mm": job["dimensions_mm"],
             }
         return {
