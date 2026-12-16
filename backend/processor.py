@@ -34,19 +34,16 @@ if str(BACKEND_DIR) not in sys.path:
 from rembg import new_session, remove  # noqa: E402
 from torchvision import transforms as TF  # noqa: E402
 from vggt.models.vggt import VGGT  # noqa: E402
-from vggt.utils.geometry import closed_form_inverse_se3, unproject_depth_map_to_point_map  # noqa: E402
 from vggt.utils.pose_enc import pose_encoding_to_extri_intri  # noqa: E402
 
 MODEL_ID = os.getenv("VGGT_MODEL_ID", "facebook/VGGT-1B")
 LOCAL_WEIGHTS_PATH = Path(
     os.getenv("VGGT_WEIGHTS_PATH", str(BACKEND_DIR / ".cache" / "model.safetensors"))
 )
-REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "birefnet-general")
+REMBG_MODEL_NAME = os.getenv("REMBG_MODEL_NAME", "isnet-general-use")
 TARGET_INPUT_MAX_PX = int(os.getenv("SCAN_MAX_INPUT_PX", "1280"))
 VGGT_TARGET_SIZE = int(os.getenv("VGGT_TARGET_SIZE", "518"))
-POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "9"))
-MAX_POINT_CLOUD_POINTS = int(os.getenv("SCAN_MAX_POINTS", "120000"))
-MAX_MESH_TRIANGLES = int(os.getenv("SCAN_MAX_TRIANGLES", "60000"))
+POISSON_DEPTH = int(os.getenv("POISSON_DEPTH", "8"))
 TARGET_MODEL_MM = float(os.getenv("SCAN_TARGET_SIZE_MM", "100.0"))
 
 _model_lock = threading.Lock()
@@ -61,22 +58,12 @@ def get_device() -> str:
 
 
 def get_rembg_session():
-    """Return lazily initialized rembg session with fallback to isnet-general-use."""
+    """Return lazily initialized rembg session."""
     global _rembg_session
     with _model_lock:
         if _rembg_session is None:
             logger.info("Loading rembg session (%s)...", REMBG_MODEL_NAME)
-            try:
-                _rembg_session = new_session(REMBG_MODEL_NAME)
-            except Exception as exc:
-                if REMBG_MODEL_NAME == "isnet-general-use":
-                    raise
-                logger.warning(
-                    "Failed to load rembg model '%s' (%s); falling back to isnet-general-use.",
-                    REMBG_MODEL_NAME,
-                    exc,
-                )
-                _rembg_session = new_session("isnet-general-use")
+            _rembg_session = new_session(REMBG_MODEL_NAME)
         return _rembg_session
 
 
@@ -154,7 +141,7 @@ def get_vggt_model() -> tuple[VGGT, str]:
                 patch_size=14,
                 embed_dim=1024,
                 enable_camera=True,
-                enable_depth=True,
+                enable_depth=False,
                 enable_track=False,
             )
             _load_weights_streaming(model, weights_path, device=device)
@@ -213,7 +200,7 @@ def _pad_alpha_mask_like_vggt(
     """Resize and pad an alpha channel to match the VGGT batch tensor geometry."""
     new_width, new_height = _compute_vggt_dims(*alpha.size, target_size=target_size)
     resized = alpha.resize((new_width, new_height), Image.Resampling.BILINEAR)
-    arr = np.asarray(resized, dtype=np.uint8) > 140
+    arr = np.asarray(resized, dtype=np.uint8) > 127
 
     batch_h, batch_w = target_hw if target_hw is not None else (target_size, target_size)
     h_pad = batch_h - arr.shape[0]
@@ -225,7 +212,7 @@ def _pad_alpha_mask_like_vggt(
 
     if h_pad > 0 or w_pad > 0:
         arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
-    return _erode_foreground_mask(arr)
+    return _erode_foreground_mask(arr, pixels=3)
 
 
 def _preprocess_images_for_vggt(
@@ -305,33 +292,18 @@ def _remove_background_batch(
     return raw_paths, np.stack(fg_masks, axis=0)
 
 
-def _compute_depth_edge_mask(depth_maps: np.ndarray, rel_threshold: float = 0.06) -> np.ndarray:
-    """Identify pixels with steep depth discontinuities (flying pixels at object silhouettes)."""
-    d = depth_maps[..., 0] if depth_maps.ndim == 4 else depth_maps
-    grad_x = np.abs(np.diff(d, axis=-1, prepend=d[..., :1]))
-    grad_y = np.abs(np.diff(d, axis=-2, prepend=d[..., :1, :]))
-    rel_grad = np.maximum(grad_x, grad_y) / (np.abs(d) + 1e-6)
-    return rel_grad <= rel_threshold
-
-
 def _extract_point_cloud(
     world_points: np.ndarray,
     world_points_conf: np.ndarray,
     colors_rgb: np.ndarray,
     fg_masks: np.ndarray,
-    depth_maps: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Filter VGGT 3D points per frame using foreground mask, depth-edge filter, and confidence."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter VGGT world_points per frame using foreground mask, finiteness, and tail trim."""
     finite_mask = (
         np.isfinite(world_points).all(axis=-1)
         & np.isfinite(world_points_conf)
         & (world_points_conf > 1e-4)
     )
-
-    if depth_maps is not None and depth_maps.shape[:3] == world_points_conf.shape:
-        edge_clean = finite_mask & _compute_depth_edge_mask(depth_maps)
-        if np.count_nonzero(edge_clean) >= 500:
-            finite_mask = edge_clean
 
     if fg_masks.shape == world_points_conf.shape:
         fg_valid = finite_mask & fg_masks
@@ -348,23 +320,18 @@ def _extract_point_cloud(
         for idx in range(world_points.shape[0]):
             frame_valid = finite_mask[idx]
             if np.any(frame_valid):
-                thr = float(np.percentile(world_points_conf[idx][frame_valid], 15.0))
+                thr = float(np.percentile(world_points_conf[idx][frame_valid], 12.0))
                 keep_mask[idx] = frame_valid & (world_points_conf[idx] >= thr)
     else:
-        thr = float(np.percentile(world_points_conf[finite_mask], 15.0))
+        thr = float(np.percentile(world_points_conf[finite_mask], 12.0))
         keep_mask = finite_mask & (world_points_conf >= thr)
 
-    frame_grid = np.broadcast_to(
-        np.arange(world_points.shape[0], dtype=np.int32)[:, None, None],
-        world_points_conf.shape,
-    )
     filtered_pts = world_points[keep_mask].astype(np.float64)
     filtered_cols = colors_rgb[keep_mask].astype(np.float64)
-    filtered_frames = frame_grid[keep_mask]
     if filtered_pts.shape[0] < 200:
         raise ValueError("Too few high-confidence 3D points after filtering.")
 
-    return filtered_pts, filtered_cols, filtered_frames
+    return filtered_pts, filtered_cols
 
 
 def _to_largest_trimesh(o3d_mesh: o3d.geometry.TriangleMesh) -> trimesh.Trimesh:
@@ -395,49 +362,19 @@ def _clean_o3d_mesh(mesh: o3d.geometry.TriangleMesh) -> o3d.geometry.TriangleMes
     return mesh
 
 
-def _prune_poisson_mesh(
+def _prune_poisson_by_distance(
     mesh: o3d.geometry.TriangleMesh,
-    densities: np.ndarray | None,
     pcd: o3d.geometry.PointCloud,
     max_dist: float,
-    density_quantile: float = 0.05,
 ) -> o3d.geometry.TriangleMesh:
-    """Discard low-density Poisson bubbles and vertices far from actual reconstructed points."""
-    remove_mask = np.zeros(len(mesh.vertices), dtype=bool)
-    if densities is not None and len(densities) == len(mesh.vertices) and len(densities) > 100:
-        dens_arr = np.asarray(densities)
-        remove_mask |= dens_arr < float(np.quantile(dens_arr, density_quantile))
-
+    """Discard Poisson extrapolation far from actual reconstructed points."""
     vert_pcd = o3d.geometry.PointCloud()
     vert_pcd.points = mesh.vertices
     dists = np.asarray(vert_pcd.compute_point_cloud_distance(pcd))
-    remove_mask |= dists > max_dist
-
+    remove_mask = dists > max_dist
     if np.count_nonzero(~remove_mask) > 100:
         mesh.remove_vertices_by_mask(remove_mask)
     return _clean_o3d_mesh(mesh)
-
-
-def _transfer_vertex_colors_idw(
-    mesh: o3d.geometry.TriangleMesh,
-    pcd: o3d.geometry.PointCloud,
-    k: int = 8,
-) -> None:
-    """Assign smooth vertex colors via inverse-distance weighted k-NN interpolation."""
-    if not pcd.has_colors() or len(mesh.vertices) == 0:
-        return
-    pcd_pts = np.asarray(pcd.points)
-    pcd_cols = np.asarray(pcd.colors)
-    mesh_verts = np.asarray(mesh.vertices)
-    k_eff = min(k, len(pcd_pts))
-    dists, nn_idx = cKDTree(pcd_pts).query(mesh_verts, k=k_eff)
-    if k_eff == 1:
-        colors = pcd_cols[nn_idx]
-    else:
-        weights = 1.0 / (dists + 1e-8)
-        weights /= np.sum(weights, axis=1, keepdims=True)
-        colors = np.sum(pcd_cols[nn_idx] * weights[..., None], axis=1)
-    mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(colors, 0.0, 1.0))
 
 
 def _synthesize_base_cap_points(
@@ -512,204 +449,42 @@ def _estimate_world_up(extrinsics: np.ndarray) -> np.ndarray:
     return up_vec / up_norm
 
 
-def _estimate_camera_centers(extrinsics: np.ndarray) -> np.ndarray:
-    """Compute 3D world-space camera centers from OpenCV cam-from-world extrinsics (S, 3, 4)."""
-    cam_to_world = closed_form_inverse_se3(extrinsics)
-    return cam_to_world[:, :3, 3]
-
-
-def _orient_normals_camera_aware(
-    pcd: o3d.geometry.PointCloud,
-    orig_points: np.ndarray,
-    orig_frame_indices: np.ndarray | None,
-    camera_centers: np.ndarray | None,
-    fallback_center: np.ndarray,
-) -> None:
-    """Orient point normals toward observing cameras (handling concave geometry) and refine."""
-    pts_arr = np.asarray(pcd.points)
-    normals_arr = np.asarray(pcd.normals).copy()
-
-    if (
-        camera_centers is not None
-        and orig_frame_indices is not None
-        and len(orig_points) == len(orig_frame_indices)
-        and len(camera_centers) > 0
-    ):
-        _, nn_orig = cKDTree(orig_points).query(pts_arr, k=1)
-        cam_pos = camera_centers[orig_frame_indices[nn_orig]]
-        to_cam = cam_pos - pts_arr
-        normals_arr[np.sum(normals_arr * to_cam, axis=1) < 0] *= -1.0
-    else:
-        normals_arr[np.sum(normals_arr * (pts_arr - fallback_center), axis=1) < 0] *= -1.0
-
-    pcd.normals = o3d.utility.Vector3dVector(normals_arr)
-    try:
-        pcd.orient_normals_consistent_tangent_plane(k=15)
-    except Exception:
-        logger.debug("Consistent tangent-plane normal orientation skipped; using camera-facing normals.")
-
-
-def _align_frames_icp(
-    points: np.ndarray,
-    frame_indices: np.ndarray,
-    camera_centers: np.ndarray | None,
-) -> np.ndarray:
-    """Refine multi-view alignment with Point-to-Plane ICP to eliminate inter-view double surfaces."""
-    unique_frames = np.unique(frame_indices)
-    if len(unique_frames) <= 1 or len(points) < 500:
-        return points
-
-    bbox_diag = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0))) or 1.0
-    voxel_icp = bbox_diag / 80.0
-    max_corr = bbox_diag * 0.04
-
-    def _prep_cloud(pts: np.ndarray, cam_pos: np.ndarray | None) -> o3d.geometry.PointCloud:
-        pc = o3d.geometry.PointCloud()
-        pc.points = o3d.utility.Vector3dVector(pts)
-        if len(pts) > 15_000:
-            pc = pc.voxel_down_sample(voxel_size=voxel_icp)
-        pc.estimate_normals(
-            search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=bbox_diag * 0.04, max_nn=25)
-        )
-        if cam_pos is not None:
-            p_arr = np.asarray(pc.points)
-            n_arr = np.asarray(pc.normals).copy()
-            n_arr[np.sum(n_arr * (cam_pos - p_arr), axis=1) < 0] *= -1.0
-            pc.normals = o3d.utility.Vector3dVector(n_arr)
-        return pc
-
-    aligned = points.copy()
-    ref_mask = frame_indices == unique_frames[0]
-    ref_cam = camera_centers[unique_frames[0]] if camera_centers is not None else None
-    ref_pcd = _prep_cloud(aligned[ref_mask], ref_cam)
-
-    for fid in unique_frames[1:]:
-        f_mask = frame_indices == fid
-        f_pts = aligned[f_mask]
-        if len(f_pts) < 100:
-            continue
-        f_cam = camera_centers[fid] if camera_centers is not None else None
-        src_pcd = _prep_cloud(f_pts, f_cam)
-        try:
-            reg = o3d.pipelines.registration.registration_icp(
-                src_pcd,
-                ref_pcd,
-                max_corr,
-                np.eye(4),
-                o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-                o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=30),
-            )
-            if reg.fitness >= 0.25:
-                rot = reg.transformation[:3, :3]
-                trans = reg.transformation[:3, 3]
-                f_pts_aligned = f_pts @ rot.T + trans
-                aligned[f_mask] = f_pts_aligned
-                ref_pcd += _prep_cloud(f_pts_aligned, f_cam)
-                ref_pcd = ref_pcd.voxel_down_sample(voxel_size=voxel_icp)
-            else:
-                ref_pcd += src_pcd
-        except Exception:
-            logger.debug("ICP alignment skipped for frame %s", fid)
-            ref_pcd += src_pcd
-
-    return aligned
-
-
-def _bilateral_smooth_point_cloud(
-    pcd: o3d.geometry.PointCloud,
-    diag: float,
-    k: int = 24,
-    iterations: int = 3,
-) -> o3d.geometry.PointCloud:
-    """Smooth point cloud along local normals while preserving sharp edges (bilateral MLS)."""
-    pts = np.asarray(pcd.points).copy()
-    normals = np.asarray(pcd.normals).copy()
-    if len(pts) < k + 1:
-        return pcd
-
-    sigma_s = max(diag * 0.035, 1e-6)
-    sigma_n = 0.25
-
-    for _ in range(iterations):
-        dists, nn_idx = cKDTree(pts).query(pts, k=k)
-        dp = pts[nn_idx] - pts[:, None, :]
-        dn = np.sum(normals[:, None, :] * dp, axis=-1)
-        w_s = np.exp(-0.5 * (dists / sigma_s) ** 2)
-        n_dot = np.clip(np.sum(normals[:, None, :] * normals[nn_idx], axis=-1), 0.0, 1.0)
-        w_n = np.exp(-0.5 * ((1.0 - n_dot) / sigma_n) ** 2)
-        w = w_s * w_n
-        offset = np.sum(w * dn, axis=1) / (np.sum(w, axis=1) + 1e-12)
-        pts = pts + offset[:, None] * normals
-
-    pcd.points = o3d.utility.Vector3dVector(pts)
-    pcd.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.025, max_nn=30)
-    )
-    return pcd
-
-
 def _point_cloud_to_open3d_mesh(
     points: np.ndarray,
     colors: np.ndarray,
     camera_up_vec: np.ndarray | None = None,
-    point_frame_indices: np.ndarray | None = None,
-    camera_centers: np.ndarray | None = None,
 ) -> o3d.geometry.TriangleMesh:
-    """Align views, denoise & smooth point cloud, close base, and build a smooth Poisson mesh."""
-    if point_frame_indices is not None:
-        points = _align_frames_icp(points, point_frame_indices, camera_centers)
-
+    """Clean point cloud, close unphotographed base openings, and build a smooth Poisson mesh."""
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
     pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0.0, 1.0))
 
-    if len(pcd.points) > MAX_POINT_CLOUD_POINTS:
+    if len(pcd.points) > 12_000:
         bbox = pcd.get_axis_aligned_bounding_box()
         diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
-        pcd = pcd.voxel_down_sample(voxel_size=diag / 160.0)
+        pcd = pcd.voxel_down_sample(voxel_size=diag / 65.0)
 
-    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=30, std_ratio=1.2)
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=28, std_ratio=1.3)
     if len(pcd.points) < 100:
         raise ValueError("Point cloud became too sparse after outlier removal.")
 
     bbox = pcd.get_axis_aligned_bounding_box()
     diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
-    pcd_rad, _ = pcd.remove_radius_outlier(nb_points=10, radius=diag * 0.02)
-    if len(pcd_rad.points) >= 500:
-        pcd = pcd_rad
-
-    bbox = pcd.get_axis_aligned_bounding_box()
-    diag = float(np.linalg.norm(bbox.get_extent())) or 1.0
     pcd.estimate_normals(
-        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.03, max_nn=30)
+        search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=diag * 0.08, max_nn=35)
     )
 
-    pts_arr = np.asarray(pcd.points)
-    center = np.median(pts_arr, axis=0)
-    _orient_normals_camera_aware(
-        pcd=pcd,
-        orig_points=points,
-        orig_frame_indices=point_frame_indices,
-        camera_centers=camera_centers,
-        fallback_center=center,
-    )
-
-    # Bilateral normal-guided point smoothing eliminates multi-view depth ripples before Poisson.
-    pcd = _bilateral_smooth_point_cloud(pcd, diag=diag, k=24, iterations=3)
-    _orient_normals_camera_aware(
-        pcd=pcd,
-        orig_points=points,
-        orig_frame_indices=point_frame_indices,
-        camera_centers=camera_centers,
-        fallback_center=center,
-    )
+    # Orient normals away from interior core so open-bottom captures do not invert or fold.
     pts_arr = np.asarray(pcd.points)
     normals_arr = np.asarray(pcd.normals).copy()
+    center = np.median(pts_arr, axis=0)
+    normals_arr[np.sum(normals_arr * (pts_arr - center), axis=1) < 0] *= -1.0
+    pcd.normals = o3d.utility.Vector3dVector(normals_arr)
 
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+    mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
         pcd, depth=POISSON_DEPTH, linear_fit=False
     )
-    mesh = _prune_poisson_mesh(mesh, densities, pcd, max_dist=diag * 0.035, density_quantile=0.05)
+    mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.045)
 
     cap_result = _synthesize_base_cap_points(_to_largest_trimesh(mesh), center)
     up_vec = camera_up_vec
@@ -718,20 +493,26 @@ def _point_cloud_to_open3d_mesh(
         pcd_closed = o3d.geometry.PointCloud()
         pcd_closed.points = o3d.utility.Vector3dVector(np.vstack([pts_arr, cap_pts]))
         pcd_closed.normals = o3d.utility.Vector3dVector(np.vstack([normals_arr, cap_normals]))
-        mesh, densities_closed = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
             pcd_closed, depth=POISSON_DEPTH, linear_fit=False
         )
-        mesh = _prune_poisson_mesh(
-            mesh, densities_closed, pcd_closed, max_dist=diag * 0.035, density_quantile=0.04
-        )
-
-    mesh = mesh.filter_smooth_taubin(number_of_iterations=30)
-    _transfer_vertex_colors_idw(mesh, pcd, k=8)
-
-    if len(mesh.triangles) > MAX_MESH_TRIANGLES:
-        mesh = mesh.simplify_quadric_decimation(target_number_of_triangles=MAX_MESH_TRIANGLES)
         mesh = _clean_o3d_mesh(mesh)
-        _transfer_vertex_colors_idw(mesh, pcd, k=8)
+
+    mesh = mesh.filter_smooth_laplacian(number_of_iterations=5, lambda_filter=0.5)
+    mesh = mesh.filter_smooth_taubin(number_of_iterations=55)
+    if 0 < len(mesh.triangles) <= 40_000:
+        mesh = mesh.subdivide_loop(number_of_iterations=1)
+    if len(points) > 0 and len(colors) == len(points) and len(mesh.vertices) > 0:
+        mesh_verts = np.asarray(mesh.vertices)
+        k_eff = min(8, len(points))
+        dists, nn_idx = cKDTree(points).query(mesh_verts, k=k_eff)
+        if k_eff == 1:
+            sampled_cols = colors[nn_idx]
+        else:
+            weights = 1.0 / (dists + 1e-8)
+            weights /= np.sum(weights, axis=1, keepdims=True)
+            sampled_cols = np.sum(colors[nn_idx] * weights[..., None], axis=1)
+        mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(sampled_cols, 0.0, 1.0))
 
     mesh.compute_vertex_normals()
 
@@ -821,42 +602,25 @@ def process_images_to_stl(
 
         with torch.no_grad():
             predictions = model(images_tensor)
-            extrinsics, intrinsics = pose_encoding_to_extri_intri(
+            extrinsics, _ = pose_encoding_to_extri_intri(
                 predictions["pose_enc"], images_tensor.shape[-2:]
             )
 
-        extrinsics_np = extrinsics.squeeze(0).detach().cpu().numpy()
-        intrinsics_np = intrinsics.squeeze(0).detach().cpu().numpy()
-        camera_up_vec = _estimate_world_up(extrinsics_np)
-        camera_centers = _estimate_camera_centers(extrinsics_np)
+        world_points = predictions["world_points"].squeeze(0).detach().cpu().numpy()
+        world_points_conf = predictions["world_points_conf"].squeeze(0).detach().cpu().numpy()
+        extrinsics = extrinsics.squeeze(0).detach().cpu().numpy()
+        camera_up_vec = _estimate_world_up(extrinsics)
         colors_rgb = images_tensor.permute(0, 2, 3, 1).detach().cpu().numpy()
 
-        depth_maps = None
-        if "depth" in predictions and "depth_conf" in predictions:
-            depth_maps = predictions["depth"].squeeze(0).detach().cpu().numpy()
-            depth_conf = predictions["depth_conf"].squeeze(0).detach().cpu().numpy()
-            world_points = unproject_depth_map_to_point_map(depth_maps, extrinsics_np, intrinsics_np)
-            world_points_conf = depth_conf
-        else:
-            world_points = predictions["world_points"].squeeze(0).detach().cpu().numpy()
-            world_points_conf = predictions["world_points_conf"].squeeze(0).detach().cpu().numpy()
-
     _report("Filtering 3D points...")
-    points, colors, point_frames = _extract_point_cloud(
+    points, colors = _extract_point_cloud(
         world_points=world_points,
         world_points_conf=world_points_conf,
         colors_rgb=colors_rgb,
         fg_masks=fg_masks,
-        depth_maps=depth_maps,
     )
-    _report("Reconstructing high-detail surface mesh (Open3D)...")
-    o3d_mesh = _point_cloud_to_open3d_mesh(
-        points,
-        colors,
-        camera_up_vec=camera_up_vec,
-        point_frame_indices=point_frames,
-        camera_centers=camera_centers,
-    )
+    _report("Reconstructing surface mesh (Open3D)...")
+    o3d_mesh = _point_cloud_to_open3d_mesh(points, colors, camera_up_vec=camera_up_vec)
     _report("Exporting .STL (Trimesh)...")
     return _finalize_trimesh_and_export(o3d_mesh, out_path)
 

@@ -6,9 +6,11 @@ import logging
 import os
 import queue
 import shutil
+import subprocess
 import threading
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,28 @@ _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _worker_thread: threading.Thread | None = None
 _model_status = "idle"
+_SERVER_STARTED_AT = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _get_git_commit() -> str:
+    """Return short current git commit hash if available."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(BACKEND_DIR.parent),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        return out.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+_GIT_COMMIT = _get_git_commit()
+_PROCESSOR_MTIME = datetime.fromtimestamp(
+    (BACKEND_DIR / "processor.py").stat().st_mtime, tz=timezone.utc
+).astimezone().isoformat(timespec="seconds")
 
 
 def _process_job(job_id: str) -> None:
@@ -108,6 +132,12 @@ def _worker_loop() -> None:
 async def lifespan(_app: FastAPI):
     """Start and gracefully stop the background scan worker thread."""
     global _worker_thread
+    logger.info(
+        "Server started at %s | git_commit=%s | processor_mtime=%s",
+        _SERVER_STARTED_AT,
+        _GIT_COMMIT,
+        _PROCESSOR_MTIME,
+    )
     _worker_thread = threading.Thread(target=_worker_loop, name="scan-worker", daemon=True)
     _worker_thread.start()
     try:
@@ -133,8 +163,14 @@ app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
 
 @app.get("/health")
 def health_check() -> dict[str, str]:
-    """Return service health and background model preload status."""
-    return {"status": "ok", "models": _model_status}
+    """Return service health, model preload status, and active code version/refresh time."""
+    return {
+        "status": "ok",
+        "models": _model_status,
+        "git_commit": _GIT_COMMIT,
+        "started_at": _SERVER_STARTED_AT,
+        "processor_mtime": _PROCESSOR_MTIME,
+    }
 
 
 @app.post("/api/scan")
