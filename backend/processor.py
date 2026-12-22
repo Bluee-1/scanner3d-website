@@ -377,9 +377,20 @@ def _prune_poisson_by_distance(
     return _clean_o3d_mesh(mesh)
 
 
+def _orthonormal_basis_from_up(up_vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return two unit vectors spanning the horizontal plane perpendicular to up_vec."""
+    ref = np.array([1.0, 0.0, 0.0]) if abs(up_vec[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+    u_axis = np.cross(up_vec, ref)
+    u_axis /= np.linalg.norm(u_axis) + 1e-12
+    v_axis = np.cross(up_vec, u_axis)
+    v_axis /= np.linalg.norm(v_axis) + 1e-12
+    return u_axis, v_axis
+
+
 def _synthesize_base_cap_points(
     tm: trimesh.Trimesh,
     interior_center: np.ndarray,
+    up_hint: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Synthesize planar base cap points and outward normals for unphotographed open undersides."""
     if len(tm.faces) == 0 or tm.is_watertight:
@@ -392,13 +403,20 @@ def _synthesize_base_cap_points(
 
     b_pts = tm.vertices[np.unique(boundary_edges)]
     b_center = b_pts.mean(axis=0)
-    _, _, vh = np.linalg.svd(b_pts - b_center)
-    up_vec = vh[-1]
-    if np.dot(up_vec, interior_center - b_center) < 0:
-        up_vec = -up_vec
-    up_vec = up_vec / (np.linalg.norm(up_vec) + 1e-12)
+    if up_hint is not None and np.linalg.norm(up_hint) > 1e-6:
+        up_vec = up_hint / (np.linalg.norm(up_hint) + 1e-12)
+        if np.dot(up_vec, interior_center - b_center) < 0:
+            up_vec = -up_vec
+        u_axis, v_axis = _orthonormal_basis_from_up(up_vec)
+    else:
+        _, _, vh = np.linalg.svd(b_pts - b_center)
+        up_vec = vh[-1]
+        if np.dot(up_vec, interior_center - b_center) < 0:
+            up_vec = -up_vec
+        up_vec = up_vec / (np.linalg.norm(up_vec) + 1e-12)
+        u_axis, v_axis = vh[0], vh[1]
 
-    uv_rim = np.column_stack([(b_pts - b_center) @ vh[0], (b_pts - b_center) @ vh[1]])
+    uv_rim = np.column_stack([(b_pts - b_center) @ u_axis, (b_pts - b_center) @ v_axis])
     try:
         hull = ConvexHull(uv_rim)
     except Exception:
@@ -414,7 +432,7 @@ def _synthesize_base_cap_points(
     if len(cap_uv) < 10:
         return None
 
-    cap_pts = b_center + cap_uv[:, 0:1] * vh[0] + cap_uv[:, 1:2] * vh[1]
+    cap_pts = b_center + cap_uv[:, 0:1] * u_axis + cap_uv[:, 1:2] * v_axis
     cap_normals = np.tile(-up_vec, (len(cap_pts), 1))
     return cap_pts, cap_normals, up_vec
 
@@ -486,10 +504,14 @@ def _point_cloud_to_open3d_mesh(
     )
     mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.045)
 
-    cap_result = _synthesize_base_cap_points(_to_largest_trimesh(mesh), center)
+    cap_result = _synthesize_base_cap_points(
+        _to_largest_trimesh(mesh), center, up_hint=camera_up_vec
+    )
     up_vec = camera_up_vec
     if cap_result is not None:
-        cap_pts, cap_normals, up_vec = cap_result
+        cap_pts, cap_normals, cap_up_vec = cap_result
+        if up_vec is None:
+            up_vec = cap_up_vec
         pcd_closed = o3d.geometry.PointCloud()
         pcd_closed.points = o3d.utility.Vector3dVector(np.vstack([pts_arr, cap_pts]))
         pcd_closed.normals = o3d.utility.Vector3dVector(np.vstack([normals_arr, cap_normals]))
