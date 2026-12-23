@@ -522,12 +522,16 @@ def _point_cloud_to_open3d_mesh(
         mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
             pcd_closed, depth=POISSON_DEPTH, linear_fit=False
         )
-        mesh = _prune_poisson_by_distance(mesh, pcd_closed, diag * 0.055)
+        mesh = _prune_poisson_by_distance(mesh, pcd_closed, diag * 0.02)
 
     mesh = mesh.filter_smooth_laplacian(number_of_iterations=5, lambda_filter=0.5)
     mesh = mesh.filter_smooth_taubin(number_of_iterations=60)
     if 0 < len(mesh.triangles) <= 40_000:
-        mesh = mesh.subdivide_loop(number_of_iterations=1)
+        sub = mesh.subdivide_loop(number_of_iterations=1)
+        if np.isfinite(np.asarray(sub.vertices)).all():
+            mesh = sub
+        else:
+            mesh = mesh.subdivide_midpoint(number_of_iterations=1)
     if len(points) > 0 and len(colors) == len(points) and len(mesh.vertices) > 0:
         mesh_verts = np.asarray(mesh.vertices)
         k_eff = min(8, len(points))
