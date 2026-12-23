@@ -212,7 +212,7 @@ def _pad_alpha_mask_like_vggt(
 
     if h_pad > 0 or w_pad > 0:
         arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
-    return _erode_foreground_mask(arr, pixels=3)
+    return _erode_foreground_mask(arr, pixels=4)
 
 
 def _preprocess_images_for_vggt(
@@ -525,7 +525,7 @@ def _point_cloud_to_open3d_mesh(
         mesh = _clean_o3d_mesh(mesh)
 
     mesh = mesh.filter_smooth_laplacian(number_of_iterations=5, lambda_filter=0.5)
-    mesh = mesh.filter_smooth_taubin(number_of_iterations=55)
+    mesh = mesh.filter_smooth_taubin(number_of_iterations=60)
     if 0 < len(mesh.triangles) <= 40_000:
         mesh = mesh.subdivide_loop(number_of_iterations=1)
     if len(points) > 0 and len(colors) == len(points) and len(mesh.vertices) > 0:
