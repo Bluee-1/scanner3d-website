@@ -126,6 +126,16 @@ function bindViewerControls() {
     btnLighting.addEventListener('click', () => {
       isFlatLighting = !isFlatLighting;
       applyLightingState();
+      const hint = document.getElementById('lighting-hint');
+      if (hint) hint.classList.add('hidden');
+    });
+  }
+
+  const btnDismissHint = document.getElementById('btn-dismiss-lighting-hint');
+  if (btnDismissHint) {
+    btnDismissHint.addEventListener('click', () => {
+      const hint = document.getElementById('lighting-hint');
+      if (hint) hint.classList.add('hidden');
     });
   }
 }

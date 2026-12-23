@@ -133,9 +133,15 @@
     <!-- STEP 3: 3D VIEWER & STL DOWNLOAD -->
     <section id="viewer-section" class="hidden stack">
       <div id="three-container" class="viewer-frame">
-        <button id="btn-toggle-lighting" type="button" class="viewer-pill btn-glass" aria-pressed="true" title="Toggle between full-bright flat colors and directional lighting">
-          Light: Full
-        </button>
+        <div class="viewer-controls">
+          <div id="lighting-hint" class="viewer-hint" role="status">
+            <span>Tap to toggle lighting</span>
+            <button id="btn-dismiss-lighting-hint" type="button" class="viewer-hint-close" aria-label="Dismiss hint">×</button>
+          </div>
+          <button id="btn-toggle-lighting" type="button" class="viewer-pill btn-glass" aria-pressed="true" title="Toggle between full-bright flat colors and directional lighting">
+            Light: Full
+          </button>
+        </div>
       </div>
 
       <div class="card glass">

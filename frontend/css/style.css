@@ -426,7 +426,12 @@ footer.site { padding: 40px 0 max(40px, env(safe-area-inset-bottom)); }
 #status-text { color: var(--text-2); font-size: 15px; }
 
 .viewer-frame { position: relative; width: 100%; height: 340px; overflow: hidden; background: #0f172a; border-radius: 32px; border: 1px solid var(--glass-edge); box-shadow: var(--glass-shadow); }
-.viewer-pill { position: absolute; top: 14px; right: 14px; z-index: 5; min-height: 34px; padding: 0 14px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.viewer-controls { position: absolute; top: 14px; right: 14px; z-index: 5; display: flex; align-items: center; gap: 8px; }
+.viewer-pill { min-height: 34px; padding: 0 14px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.viewer-hint { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(15, 23, 42, 0.88); border: 1px solid var(--glass-edge); color: var(--text); font-size: 11px; font-weight: 500; white-space: nowrap; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); }
+.viewer-hint::after { content: ''; position: absolute; right: -5px; top: 50%; width: 8px; height: 8px; background: rgba(15, 23, 42, 0.88); border-top: 1px solid var(--glass-edge); border-right: 1px solid var(--glass-edge); transform: translateY(-50%) rotate(45deg); }
+.viewer-hint-close { background: none; border: 0; color: var(--text-2); font-size: 14px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.viewer-hint-close:hover { color: var(--text); }
 .card { border-radius: 22px; padding: 16px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; color: var(--text-2); }
 #model-dimensions { color: var(--text); font-weight: 600; white-space: nowrap; }
 
