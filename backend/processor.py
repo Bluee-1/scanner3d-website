@@ -212,7 +212,7 @@ def _pad_alpha_mask_like_vggt(
 
     if h_pad > 0 or w_pad > 0:
         arr = np.pad(arr, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
-    return _erode_foreground_mask(arr, pixels=4)
+    return _erode_foreground_mask(arr, pixels=5)
 
 
 def _preprocess_images_for_vggt(
