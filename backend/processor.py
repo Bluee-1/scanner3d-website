@@ -408,6 +408,9 @@ def _synthesize_base_cap_points(
         if np.dot(up_vec, interior_center - b_center) < 0:
             up_vec = -up_vec
         u_axis, v_axis = _orthonormal_basis_from_up(up_vec)
+        # Anchor the cap near the lowest rim along up_vec so a side hole does not pull the cap upward.
+        heights = (b_pts - interior_center) @ up_vec
+        cap_origin = interior_center + float(np.percentile(heights, 20.0)) * up_vec
     else:
         _, _, vh = np.linalg.svd(b_pts - b_center)
         up_vec = vh[-1]
@@ -415,8 +418,9 @@ def _synthesize_base_cap_points(
             up_vec = -up_vec
         up_vec = up_vec / (np.linalg.norm(up_vec) + 1e-12)
         u_axis, v_axis = vh[0], vh[1]
+        cap_origin = b_center
 
-    uv_rim = np.column_stack([(b_pts - b_center) @ u_axis, (b_pts - b_center) @ v_axis])
+    uv_rim = np.column_stack([(b_pts - cap_origin) @ u_axis, (b_pts - cap_origin) @ v_axis])
     try:
         hull = ConvexHull(uv_rim)
     except Exception:
@@ -432,7 +436,7 @@ def _synthesize_base_cap_points(
     if len(cap_uv) < 10:
         return None
 
-    cap_pts = b_center + cap_uv[:, 0:1] * u_axis + cap_uv[:, 1:2] * v_axis
+    cap_pts = cap_origin + cap_uv[:, 0:1] * u_axis + cap_uv[:, 1:2] * v_axis
     cap_normals = np.tile(-up_vec, (len(cap_pts), 1))
     return cap_pts, cap_normals, up_vec
 
@@ -502,7 +506,7 @@ def _point_cloud_to_open3d_mesh(
     mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
         pcd, depth=POISSON_DEPTH, linear_fit=False
     )
-    mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.045)
+    mesh = _prune_poisson_by_distance(mesh, pcd, diag * 0.055)
 
     cap_result = _synthesize_base_cap_points(
         _to_largest_trimesh(mesh), center, up_hint=camera_up_vec
