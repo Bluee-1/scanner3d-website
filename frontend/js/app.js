@@ -1,5 +1,5 @@
 import { initCamera, getCollectedFiles, clearFiles } from './camera.js';
-import { initViewer, loadSTLModel, loadGLBModel } from './viewer.js?v=2';
+import { initViewer, loadSTLModel, loadGLBModel } from './viewer.js?v=3';
 
 // Otomatis pakai origin saat disajikan lewat backend/Colab Tunnel, atau override via ?api=https://...
 function resolveApiBase() {

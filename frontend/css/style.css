@@ -426,6 +426,7 @@ footer.site { padding: 40px 0 max(40px, env(safe-area-inset-bottom)); }
 #status-text { color: var(--text-2); font-size: 15px; }
 
 .viewer-frame { position: relative; width: 100%; height: 340px; overflow: hidden; background: #0f172a; border-radius: 32px; border: 1px solid var(--glass-edge); box-shadow: var(--glass-shadow); }
+.viewer-pill { position: absolute; top: 14px; right: 14px; z-index: 5; min-height: 34px; padding: 0 14px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .card { border-radius: 22px; padding: 16px 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; color: var(--text-2); }
 #model-dimensions { color: var(--text); font-weight: 600; white-space: nowrap; }
 

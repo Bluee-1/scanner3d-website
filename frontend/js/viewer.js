@@ -5,7 +5,9 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
 let scene, camera, renderer, controls, currentMesh;
+let ambientLight, keyLight, fillLight;
 let isWireframe = false;
+let isFlatLighting = true;
 let defaultCameraPos = new THREE.Vector3(0, 80, 150);
 let defaultTarget = new THREE.Vector3(0, 0, 0);
 
@@ -28,15 +30,18 @@ export function initViewer(container) {
   controls.enableDamping = true;
   controls.dampingFactor = 0.05;
 
-  scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+  ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
+  scene.add(ambientLight);
 
-  const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
+  keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
   keyLight.position.set(60, 100, 80);
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0x94a3b8, 0.6);
+  fillLight = new THREE.DirectionalLight(0x94a3b8, 0.6);
   fillLight.position.set(-60, -40, -60);
   scene.add(fillLight);
+
+  applyLightingState();
 
   const gridHelper = new THREE.GridHelper(160, 16, 0x334155, 0x1e293b);
   scene.add(gridHelper);
@@ -58,9 +63,42 @@ export function initViewer(container) {
   animate();
 }
 
+function applyLightingState() {
+  if (ambientLight && keyLight && fillLight) {
+    if (isFlatLighting) {
+      ambientLight.intensity = 1.65;
+      keyLight.intensity = 0.25;
+      fillLight.intensity = 0.25;
+    } else {
+      ambientLight.intensity = 0.55;
+      keyLight.intensity = 1.2;
+      fillLight.intensity = 0.6;
+    }
+  }
+
+  if (currentMesh) {
+    currentMesh.traverse((child) => {
+      if (!child.isMesh) return;
+      if (child.userData.flatMaterial && child.userData.shadedMaterial) {
+        child.material = isFlatLighting ? child.userData.flatMaterial : child.userData.shadedMaterial;
+      }
+      if (child.material) {
+        child.material.wireframe = isWireframe;
+      }
+    });
+  }
+
+  const btnLighting = document.getElementById('btn-toggle-lighting');
+  if (btnLighting) {
+    btnLighting.textContent = isFlatLighting ? 'Light: Full' : 'Light: Shaded';
+    btnLighting.setAttribute('aria-pressed', String(isFlatLighting));
+  }
+}
+
 function bindViewerControls() {
   const btnResetCam = document.getElementById('btn-reset-camera');
   const btnWireframe = document.getElementById('btn-toggle-wireframe');
+  const btnLighting = document.getElementById('btn-toggle-lighting');
 
   if (btnResetCam) {
     btnResetCam.addEventListener('click', () => {
@@ -73,10 +111,21 @@ function bindViewerControls() {
   if (btnWireframe) {
     btnWireframe.addEventListener('click', () => {
       isWireframe = !isWireframe;
-      if (currentMesh && currentMesh.material) {
-        currentMesh.material.wireframe = isWireframe;
+      if (currentMesh) {
+        currentMesh.traverse((child) => {
+          if (child.isMesh && child.material) {
+            child.material.wireframe = isWireframe;
+          }
+        });
       }
       btnWireframe.textContent = isWireframe ? 'Wireframe: ON' : 'Wireframe: OFF';
+    });
+  }
+
+  if (btnLighting) {
+    btnLighting.addEventListener('click', () => {
+      isFlatLighting = !isFlatLighting;
+      applyLightingState();
     });
   }
 }
@@ -113,11 +162,20 @@ export function loadGLBModel(url) {
       const model = gltf.scene;
       model.traverse((child) => {
         if (child.isMesh && child.material) {
-          child.material.wireframe = isWireframe;
-          if (child.geometry?.attributes?.color) {
+          const hasVertexColors = Boolean(child.geometry?.attributes?.color);
+          if (hasVertexColors) {
             child.material.vertexColors = true;
             child.material.needsUpdate = true;
           }
+          child.userData.shadedMaterial = child.material;
+          child.userData.flatMaterial = new THREE.MeshBasicMaterial({
+            color: hasVertexColors ? 0xffffff : (child.material.color?.clone() ?? 0xffffff),
+            vertexColors: hasVertexColors,
+            map: child.material.map || null,
+            wireframe: isWireframe
+          });
+          child.material = isFlatLighting ? child.userData.flatMaterial : child.userData.shadedMaterial;
+          child.material.wireframe = isWireframe;
         }
       });
 
